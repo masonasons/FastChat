@@ -73,10 +73,8 @@ MainFrame::MainFrame() : wxFrame(nullptr, wxID_ANY, APP_NAME, wxDefaultPosition,
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
     auto* newButton = new wxButton(panel, ID_NEW, "&New conversation");
-    auto* remoteButton = new wxButton(panel, ID_REMOTE, "&Remote sessions");
     auto* settingsButton = new wxButton(panel, ID_SETTINGS, "Se&ttings");
     buttons->Add(newButton, 0, wxRIGHT, 6);
-    buttons->Add(remoteButton, 0, wxRIGHT, 6);
     buttons->Add(settingsButton, 0);
     sizer->Add(buttons, 0, wxALL, 6);
     panel->SetSizer(sizer);
@@ -101,7 +99,6 @@ MainFrame::MainFrame() : wxFrame(nullptr, wxID_ANY, APP_NAME, wxDefaultPosition,
     Bind(wxEVT_BUTTON, &MainFrame::OnSettings, this, ID_SETTINGS);
     Bind(wxEVT_MENU, &MainFrame::OnAccount, this, ID_ACCOUNT);
     Bind(wxEVT_MENU, &MainFrame::OnRemote, this, ID_REMOTE);
-    Bind(wxEVT_BUTTON, &MainFrame::OnRemote, this, ID_REMOTE);
     Bind(wxEVT_MENU, &MainFrame::OnAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Close(); }, wxID_EXIT);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { m_search->SetFocus(); }, ID_SEARCH_FOCUS);
@@ -283,6 +280,7 @@ void MainFrame::BuildMenu() {
     file->AppendSeparator();
     file->Append(ID_SETTINGS, "&Settings...\tCtrl+,");
     file->Append(ID_ACCOUNT, "&Account and credits...\tCtrl+Shift+A");
+    file->Append(ID_REMOTE, "&Remote sessions...\tCtrl+Shift+D");
     file->AppendSeparator();
     file->Append(wxID_EXIT, "E&xit");
 

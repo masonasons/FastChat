@@ -242,6 +242,12 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t)]
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+user32.GetMenu.restype = wt.HMENU
+user32.GetMenu.argtypes = [wt.HWND]
+user32.GetSubMenu.restype = wt.HMENU
+user32.GetSubMenu.argtypes = [wt.HMENU, ctypes.c_int]
+user32.GetMenuItemCount.argtypes = [wt.HMENU]
+user32.GetMenuStringW.argtypes = [wt.HMENU, wt.UINT, wt.LPWSTR, ctypes.c_int, wt.UINT]
 WM_SETTEXT, WM_GETTEXT, WM_GETTEXTLENGTH, WM_CLOSE, WM_COMMAND = 0x0C, 0x0D, 0x0E, 0x10, 0x111
 LB_GETTEXT, LB_GETTEXTLEN, LB_GETCOUNT, LB_SETCURSEL = 0x189, 0x18A, 0x18B, 0x186
 
@@ -318,6 +324,21 @@ def click(button):
 def menu_command(frame, ident):
     """A command as an accelerator key sends it (no keys are pressed)."""
     user32.PostMessageW(frame, WM_COMMAND, (1 << 16) | ident, 0)
+
+
+def menu_items(frame):
+    """Every item in a window's menu bar, as "Menu > Item" (tabs and accelerators kept)."""
+    items = []
+    bar = user32.GetMenu(frame)
+    for i in range(max(0, user32.GetMenuItemCount(bar))):
+        top = ctypes.create_unicode_buffer(256)
+        user32.GetMenuStringW(bar, i, top, 256, 0x400)
+        sub = user32.GetSubMenu(bar, i)
+        for j in range(max(0, user32.GetMenuItemCount(sub))):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetMenuStringW(sub, j, buf, 256, 0x400)
+            items.append(top.value + " > " + buf.value)
+    return items
 
 
 def set_text(hwnd, text):
@@ -606,16 +627,25 @@ def test_controller(args, info, mock_url, work):
         main = window_titled(proc.pid, "FastChat", exact=True)
         if not check(main is not None, "FastChat starts"):
             return
-        menu_command(main, ID_REMOTE)
+        items = menu_items(main)
+        check(any(i.startswith("&File > &Remote sessions...") and "Ctrl+Shift+D" in i for i in items),
+              "the File menu has Remote sessions, with Ctrl+Shift+D")
+        user32.PostMessageW(main, WM_COMMAND, ID_REMOTE, 0)  # as choosing File > Remote sessions does
         rw = window_titled(proc.pid, "Remote sessions - FastChat")
-        if not check(rw is not None, "Remote sessions opens"):
+        if not check(rw is not None, "choosing it opens Remote sessions"):
             return
         devices = wait_for(lambda: child(rw, "ListBox", index=0))
         convs = child(rw, "ListBox", index=1)
         check(wait_for(lambda: any("Python host" in r and "online" in r for r in list_rows(devices)), 30),
               "it lists the other computer, online")
+        # Choose it (another computer may still be listed from the host test).
+        row = next(i for i, r in enumerate(list_rows(devices)) if r.startswith("Python host"))
+        send(devices, LB_SETCURSEL, row)
+        user32.PostMessageW(user32.GetParent(devices), WM_COMMAND, (1 << 16) | user32.GetDlgCtrlID(devices), devices)
         check(wait_for(lambda: any("Fake conversation" in r for r in list_rows(convs)), 30),
               "and that computer's conversations")
+        if not any("Fake conversation" in r for r in list_rows(convs)):
+            print("    computers:", list_rows(devices), "| conversations:", list_rows(convs))
         check(not any(r.startswith("E2E e2e-controller") for r in list_rows(devices)), "but not itself")
         click(child(rw, "Button", "&Open"))
         cw = window_titled(proc.pid, "Fake conversation on Python host - FastChat")

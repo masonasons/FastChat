@@ -3,6 +3,9 @@ name: Build
 # Every push to master builds FastChat for Windows, macOS and Linux and replaces
 # the rolling "latest" release with the new build. FastChat's updater compares the
 # commit that release was made at (its target) with the commit it was built from.
+# The release is made once every build is done, with all of them in it: made
+# earlier, it would name the new commit while the Mac and Linux downloads were
+# missing (or still the old ones), and those computers would not update.
 
 on:
   push:
@@ -79,32 +82,7 @@ jobs:
             FastChat.zip
             FastChat-portable.zip
 
-      # The rolling "latest" release, made at this commit (the updater reads its
-      # target). A full release, not a prerelease, so /releases/latest finds it.
-      - name: Publish as the latest build
-        if: github.event_name == 'push'
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $message = (git log -1 --format=%s)
-          $notes = @"
-          Built from commit $env:GITHUB_SHA on master: $message
-
-          This release is replaced by a new build with every change to FastChat. FastChat updates itself from it (Help > Check for updates, and Settings > Updates).
-
-          - Windows: FastChat.zip (keeps its data in %APPDATA%\FastChat), or FastChat-portable.zip (keeps its data beside FastChat.exe). Windows 7 SP1 and later.
-          - macOS: FastChat-mac.zip (macOS 11 and later, Apple silicon and Intel). Signed ad hoc, not by an Apple developer: the first time, open it with Control-click > Open.
-          - Linux: FastChat-linux.zip (x86-64; Ubuntu 24.04, Fedora 40 and newer, or anything as new, with GTK 3 and libcurl). Unzip it anywhere and run FastChat in it; computer use needs an X11 session.
-          "@
-          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
-          gh release delete latest --cleanup-tag --yes 2>$null
-          gh release create latest FastChat.zip FastChat-portable.zip --latest --target $env:GITHUB_SHA `
-            --title "Latest build" --notes-file release-notes.md
-
   macos:
-    # After Windows, so the release exists to attach to.
-    needs: windows
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
@@ -129,16 +107,9 @@ jobs:
           name: FastChat-macos
           path: FastChat-mac.zip
 
-      - name: Attach to the latest build
-        if: github.event_name == 'push'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload latest FastChat-mac.zip --clobber
 
   linux:
-    # After Windows, so the release exists to attach to. Ubuntu 24.04: the
-    # package runs on distributions as new or newer.
-    needs: windows
+    # Ubuntu 24.04: the package runs on distributions as new or newer.
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -184,8 +155,37 @@ jobs:
           name: FastChat-linux
           path: FastChat-linux.zip
 
-      - name: Attach to the latest build
-        if: github.event_name == 'push'
+  # The rolling "latest" release, made at this commit (the updater reads its
+  # target), with every build that succeeded. A full release, not a prerelease,
+  # so /releases/latest finds it. Windows must have built; a Mac or Linux build
+  # that failed is left out (those computers are told there is no build yet).
+  publish:
+    needs: [windows, macos, linux]
+    if: github.event_name == 'push' && !cancelled() && needs.windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish as the latest build
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload latest FastChat-linux.zip --clobber
+        run: |
+          message="$(git log -1 --format=%s)"
+          cat > release-notes.md <<EOF
+          Built from commit $GITHUB_SHA on master: $message
+
+          This release is replaced by a new build with every change to FastChat. FastChat updates itself from it (Help > Check for updates, and Settings > Updates).
+
+          - Windows: FastChat.zip (keeps its data in %APPDATA%\FastChat), or FastChat-portable.zip (keeps its data beside FastChat.exe). Windows 7 SP1 and later.
+          - macOS: FastChat-mac.zip (macOS 11 and later, Apple silicon and Intel). Signed ad hoc, not by an Apple developer: the first time, open it with Control-click > Open.
+          - Linux: FastChat-linux.zip (x86-64; Ubuntu 24.04, Fedora 40 and newer, or anything as new, with GTK 3 and libcurl). Unzip it anywhere and run FastChat in it; computer use needs an X11 session.
+          EOF
+          ls -l dist
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest dist/*.zip --latest --target "$GITHUB_SHA" --title "Latest build" --notes-file release-notes.md

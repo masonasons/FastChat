@@ -411,16 +411,19 @@ private:
             SetRows(m_convs, {name + " is offline. FastChat must be running there, signed in, and letting your other computers in."}, 0);
             return;
         }
-        if (m_loadingConvs) return;
+        // A refresh waits for the one under way; another computer chosen does
+        // not (the answer for the one before is dropped when it comes).
+        if (m_loadingConvs && !fresh) return;
         m_loadingConvs = true;
         int generation = ++m_convGeneration;
         BrynifyClient client = MakeRemoteClient();
         RunInBackground<BrynifyResult>(
             this, [client, device]() { return client.Ask(device, remote::kList, json::object(), 20); },
             [this, device, name, generation](BrynifyResult r) {
+                if (generation != m_convGeneration) return;  // a newer request is under way
                 m_loadingConvs = false;
-                if (generation != m_convGeneration || device != SelectedDevice()) {
-                    RefreshConversations(false);  // the computer chosen changed meanwhile
+                if (device != SelectedDevice()) {
+                    RefreshConversations(true);  // the computer chosen changed meanwhile
                     return;
                 }
                 if (!r.ok) {
