@@ -91,6 +91,7 @@ json ConversationSettingsToJson(const ConversationSettings& s) {
     if (!s.commandApproval.empty()) j["commandApproval"] = s.commandApproval;
     if (!s.codexWritableFolders.empty()) j["codexWritableFolders"] = s.codexWritableFolders;
     if (!s.codexSourceThread.empty()) j["codexSourceThread"] = s.codexSourceThread;
+    if (!s.antigravitySourceSession.empty()) j["antigravitySourceSession"] = s.antigravitySourceSession;
     if (!s.agentMode.empty()) j["agentMode"] = s.agentMode;
     PutOpt(j, "webTools", s.webTools);
     PutOpt(j, "soundsEnabled", s.soundsEnabled);
@@ -132,6 +133,8 @@ ConversationSettings ConversationSettingsFromJson(const json& j) {
     s.commandApproval = j.value("commandApproval", std::string());
     if (auto source = j.find("codexSourceThread"); source != j.end() && source->is_string())
         s.codexSourceThread = source->get<std::string>();
+    if (auto source = j.find("antigravitySourceSession"); source != j.end() && source->is_string())
+        s.antigravitySourceSession = source->get<std::string>();
     if (auto folders = j.find("codexWritableFolders"); folders != j.end() && folders->is_array()) {
         for (const auto& folder : *folders) {
             if (folder.is_string() && !folder.get_ref<const std::string&>().empty())

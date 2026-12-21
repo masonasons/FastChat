@@ -8,7 +8,7 @@ on Windows, macOS, and Linux.
 
 1. Download the build for your system from [GitHub Releases](https://github.com/masonasons/FastChat/releases/latest).
 2. Open **Settings > Providers** and add a provider. If you use Codex, Claude Code,
-   or Freebuff, install its CLI and sign in there first.
+   Antigravity (`agy`), or Freebuff, install its CLI and sign in there first.
 3. Press **Ctrl+N** to start a conversation. Choose **Chat** for text,
    **Code** to work in a project folder, or **Computer use** to work with another app.
    Leave the name blank to have FastChat name it after the first reply.
@@ -58,6 +58,24 @@ see the approval and reasoning settings available for the selected provider.
   its elevated setup. Windows may ask for administrator approval.
 - **Account and credits** shows the Codex usage windows and reset times available
   for your ChatGPT login.
+
+### Antigravity (`agy`)
+
+- Install the Antigravity CLI (`agy`) and sign in with `agy login`. FastChat
+  communicates with the unmodified `agy` CLI over the Agent Client Protocol
+  (`agy acp`), using your existing Antigravity plan and quota.
+- Choose **Antigravity (agy)** in **New conversation** and press **OK** to pick
+  an existing workspace or folder, start a new session, continue an existing
+  `agy` session (with search and message preview), or start a read-only chat
+  without a workspace.
+- FastChat lists clean base models in **Ctrl+M** (such as Gemini Neon, Gemini
+  Carbon, Gemini Hydrogen, Orchestrator, and third-party models on your plan)
+  and maps **Ctrl+Shift+E** to Antigravity's thinking levels.
+- Use **Permission mode** (**Ctrl+Shift+M**) to switch between *Ask before edits
+  and commands*, *Accept edits*, *Plan first*, and *Auto* (including mid-turn),
+  and press **Ctrl+K** to compact the session with `/compact`.
+- **Account and credits** (**Ctrl+Shift+A**) and the status bar show your
+  5-hour and weekly quota windows from `agy usage --json`.
 
 ### Claude Code and Freebuff
 

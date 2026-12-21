@@ -155,7 +155,8 @@ private:
     void Regenerate();
     void ChangeModel();
     // Reasoning effort and what runs without asking, changed on the fly.
-    bool UsesClaudeCode() const;  // a code conversation on Claude Code
+    bool UsesClaudeCode() const;   // a code conversation on Claude Code
+    bool UsesAntigravity() const;  // a code conversation on Antigravity (agy)
     std::vector<std::string> EffortLevels() const;
     void SetEffort(const std::string& key);
     void NextEffort();

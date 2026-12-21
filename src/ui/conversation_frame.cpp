@@ -931,8 +931,8 @@ void ConversationFrame::Compact() {
         return;
     }
     const ProviderKindInfo* kind = FindProviderKind(provider.kind);
-    if (kind && kind->style == ApiStyle::ClaudeCode) {
-        // Claude Code compacts its own session.
+    if (kind && (kind->style == ApiStyle::ClaudeCode || kind->style == ApiStyle::Antigravity)) {
+        // Claude Code and Antigravity compact their own sessions.
         m_input->SetValue("/compact");
         Send();
         return;
@@ -964,7 +964,7 @@ bool ConversationFrame::StartTurn(bool compactOnly) {
     bool agent = false;
     if (const ProviderKindInfo* kind = FindProviderKind(provider.kind);
         kind && (kind->style == ApiStyle::ClaudeCode || kind->style == ApiStyle::Codex ||
-                 kind->style == ApiStyle::Freebuff)) {
+                 kind->style == ApiStyle::Freebuff || kind->style == ApiStyle::Antigravity)) {
         // Coding agents have their own instructions; add only the user's.
         agent = true;
         const GeneralSettings& gs = AppSettings().general;
@@ -981,12 +981,13 @@ bool ConversationFrame::StartTurn(bool compactOnly) {
     turn.toolContext.root = m_conv.folder;
     turn.codexWritableFolders = m_conv.settings.codexWritableFolders;
     turn.codexSourceThread = m_conv.settings.codexSourceThread;
+    turn.antigravitySourceSession = m_conv.settings.antigravitySourceSession;
     turn.toolContext.commandApproval = m_conv.settings.commandApproval.empty() ? g.commandApproval : m_conv.settings.commandApproval;
-    turn.agentMode = provider.kind == "claude_code" ? m_conv.settings.agentMode : std::string();
+    turn.agentMode = (provider.kind == "claude_code" || provider.kind == "antigravity") ? m_conv.settings.agentMode : std::string();
     if (m_conv.type == ConversationType::Computer) {
         const ProviderKindInfo* kind = FindProviderKind(provider.kind);
         if (kind && (kind->style == ApiStyle::ClaudeCode || kind->style == ApiStyle::Codex ||
-                     kind->style == ApiStyle::Freebuff)) {
+                     kind->style == ApiStyle::Freebuff || kind->style == ApiStyle::Antigravity)) {
             ShowError(this, "Computer use needs a model from an API provider (Anthropic, OpenAI, Gemini, OpenRouter...), "
                             "not a coding agent. Choose another model with Ctrl+M.");
             return false;
@@ -1371,7 +1372,7 @@ void ConversationFrame::OnToolRunning(const ToolCall& call, const std::string& d
 void ConversationFrame::OnApproveCommand(const std::string& what, bool isCommand, std::function<void(bool)> answer) {
     // The setting as it is now, which may have changed since the turn began
     // (unless Claude Code's own mode decides what is asked).
-    bool agentDecides = UsesClaudeCode() && !m_conv.settings.agentMode.empty();
+    bool agentDecides = (UsesClaudeCode() || UsesAntigravity()) && !m_conv.settings.agentMode.empty();
     std::string approval = EffectiveApproval();
     if (m_autoApprove || (!agentDecides && approval == "auto")) {
         answer(true);
@@ -1656,7 +1657,8 @@ void ConversationFrame::RefreshCredits() {
     ProviderConfig provider;
     std::string model, error;
     if (!ResolveModel(provider, model, error)) return;
-    if (provider.kind != "openrouter" && provider.kind != "deepseek" && provider.kind != "codex") return;
+    if (provider.kind != "openrouter" && provider.kind != "deepseek" && provider.kind != "codex" &&
+        provider.kind != "antigravity") return;
     if (NowSeconds() - m_lastCreditsCheck < 30) return;
     m_lastCreditsCheck = NowSeconds();
     RunInBackground<AccountInfo>(
@@ -1827,7 +1829,7 @@ void ConversationFrame::ShowActions() {
             mode->AppendRadioItem(ID_MODE_FIRST + static_cast<int>(i), modes[i].second);
             if (modes[i].first == current) mode->Check(ID_MODE_FIRST + static_cast<int>(i), true);
         }
-        wxString title = UsesClaudeCode() ? "Permission mo&de (Ctrl+Shift+M for the next)"
+        wxString title = (UsesClaudeCode() || UsesAntigravity()) ? "Permission mo&de (Ctrl+Shift+M for the next)"
                          : m_conv.type == ConversationType::Computer ? "Actions without as&king (Ctrl+Shift+M for the next)"
                                                                      : "Comman&ds (Ctrl+Shift+M for the next)";
         menu.AppendSubMenu(mode, title);
@@ -2113,6 +2115,12 @@ bool ConversationFrame::UsesClaudeCode() const {
     return m_conv.type == ConversationType::Code && ResolveModel(provider, model, error) && provider.kind == "claude_code";
 }
 
+bool ConversationFrame::UsesAntigravity() const {
+    ProviderConfig provider;
+    std::string model, error;
+    return m_conv.type == ConversationType::Code && ResolveModel(provider, model, error) && provider.kind == "antigravity";
+}
+
 std::vector<std::string> ConversationFrame::EffortLevels() const {
     ProviderConfig provider;
     std::string model, error;
@@ -2167,6 +2175,12 @@ wxString ConversationFrame::PermissionName(const std::string& key) const {
         if (key == "dontAsk") return "Don't ask (refuse what is not allowed already)";
         if (key == "bypassPermissions") return "Allow everything (bypass permissions)";
     }
+    if (UsesAntigravity()) {
+        if (key == "default") return "Ask before edits and commands";
+        if (key == "accept-edits") return "Accept edits, ask before commands";
+        if (key == "auto") return "Auto (Antigravity decides what needs asking)";
+        if (key == "plan") return "Plan first (plan carefully before executing)";
+    }
     ProviderConfig provider;
     std::string model, error;
     if (m_conv.type == ConversationType::Code && ResolveModel(provider, model, error) && provider.kind == "codex") {
@@ -2198,6 +2212,15 @@ std::vector<std::pair<std::string, wxString>> ConversationFrame::PermissionChoic
         }
         return choices;
     }
+    if (UsesAntigravity()) {
+        std::string setting = EffectiveApproval();
+        wxString name = setting == "auto" ? "Run without asking" : setting == "deny" ? "Never run commands" : "Ask each time";
+        choices.emplace_back("", "&Default (" + name + ", from the settings)");
+        for (const char* key : {"default", "accept-edits", "plan", "auto"}) {
+            choices.emplace_back(key, PermissionName(key));
+        }
+        return choices;
+    }
     choices.emplace_back("", "&Default (" + PermissionName(global) + ")");
     for (const char* key : {"ask", "auto", "deny"}) choices.emplace_back(key, PermissionName(key));
     ProviderConfig provider;
@@ -2208,13 +2231,15 @@ std::vector<std::pair<std::string, wxString>> ConversationFrame::PermissionChoic
 }
 
 std::string ConversationFrame::CurrentPermission() const {
-    return UsesClaudeCode() ? m_conv.settings.agentMode : m_conv.settings.commandApproval;
+    return (UsesClaudeCode() || UsesAntigravity()) ? m_conv.settings.agentMode : m_conv.settings.commandApproval;
 }
 
 void ConversationFrame::SetPermission(const std::string& key) {
     if (RemoteRefuses()) return;
     bool claude = UsesClaudeCode();
-    if (claude) m_conv.settings.agentMode = key;
+    bool agy = UsesAntigravity();
+    bool modeAgent = claude || agy;
+    if (modeAgent) m_conv.settings.agentMode = key;
     else m_conv.settings.commandApproval = key;
     SaveConversation();
     wxString name;
@@ -2222,11 +2247,11 @@ void ConversationFrame::SetPermission(const std::string& key) {
         if (k == key) name = label;
     }
     name.Replace("&", "");
-    wxString said = (claude ? "Mode: " : m_conv.type == ConversationType::Computer ? "Actions: " : "Commands: ") + name;
-    if (m_running && claude) {
-        // Claude Code switches now; "Default" is the mode FastChat's setting gives.
+    wxString said = (modeAgent ? "Mode: " : m_conv.type == ConversationType::Computer ? "Actions: " : "Commands: ") + name;
+    if (m_running && modeAgent) {
+        // Switch now; "Default" is the mode FastChat's setting gives.
         std::string mode = key;
-        if (mode.empty()) mode = EffectiveApproval() == "auto" ? "acceptEdits" : "default";
+        if (mode.empty()) mode = EffectiveApproval() == "auto" ? (agy ? "accept-edits" : "acceptEdits") : "default";
         m_runner->SetAgentMode(mode);
     }
     SetStatus(said);
@@ -2246,6 +2271,9 @@ void ConversationFrame::NextPermission() {
     if (UsesClaudeCode()) {
         cycle = {"default", "acceptEdits", "plan", "auto"};
         if (current.empty()) current = EffectiveApproval() == "auto" ? "acceptEdits" : "default";
+    } else if (UsesAntigravity()) {
+        cycle = {"default", "accept-edits", "plan", "auto"};
+        if (current.empty()) current = EffectiveApproval() == "auto" ? "accept-edits" : "default";
     } else {
         cycle = {"ask", "auto", "deny"};
         if (current.empty()) current = EffectiveApproval();
@@ -2313,6 +2341,8 @@ void ConversationFrame::ShowInfo() {
         t += "\nModel: " + DescribeModel(info) + "\nModel ID: " + model + "\nProvider: " + provider.name + "\n";
         if (provider.kind == "codex" && !m_conv.settings.codexSourceThread.empty())
             t += "Continued from Codex session: " + m_conv.settings.codexSourceThread + "\n";
+        if (provider.kind == "antigravity" && !m_conv.settings.antigravitySourceSession.empty())
+            t += "Continued from Antigravity session: " + m_conv.settings.antigravitySourceSession + "\n";
         if (info.maxOutput) t += "Longest response: " + FormatThousands(info.maxOutput) + " tokens\n";
     } else {
         t += "\n" + error + "\n";

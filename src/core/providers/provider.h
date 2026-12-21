@@ -29,6 +29,7 @@ enum class ApiStyle {
     ClaudeCode,
     Codex,
     Freebuff,
+    Antigravity,
 };
 
 struct ProviderKindInfo {
@@ -113,6 +114,13 @@ CodexSandboxReport CheckCodexSandbox(const ProviderConfig& config, const std::st
 std::string PreviewCodexSession(const ProviderConfig& config, const std::string& folder,
                                const std::string& id, std::string& error);
 
+// Local Antigravity (agy) sessions that can be continued in a new FastChat conversation.
+std::vector<std::pair<std::string, std::string>> ListAntigravitySessions(
+    const ProviderConfig& config, const std::string& folder, bool workspaceOnly, std::string& error);
+std::vector<std::string> ListAntigravityWorkspaces(const ProviderConfig& config, std::string& error);
+std::string PreviewAntigravitySession(const ProviderConfig& config, const std::string& folder,
+                                      const std::string& id, std::string& error);
+
 // ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------
@@ -194,6 +202,7 @@ struct AgentTurn {
     std::string folder;           // where it works (code conversations)
     std::vector<std::string> codexWritableFolders;
     std::string codexSourceThread;
+    std::string antigravitySourceSession;
     bool tools = false;           // false: a plain chat, no tools
     bool webTools = false;        // a chat may still search the web and read pages
     std::string approval = "ask"; // "ask", "auto", "deny"

@@ -183,6 +183,7 @@ void ChatRunner::RunAgentTurn(ChatTurn turn, Provider& provider) {
     agent.folder = turn.toolContext.root;
     agent.codexWritableFolders = turn.codexWritableFolders;
     agent.codexSourceThread = turn.codexSourceThread;
+    agent.antigravitySourceSession = turn.antigravitySourceSession;
     agent.tools = turn.tools;
     agent.webTools = turn.webTools;
     agent.approval = turn.toolContext.commandApproval;
@@ -195,9 +196,10 @@ void ChatRunner::RunAgentTurn(ChatTurn turn, Provider& provider) {
     for (int i = static_cast<int>(messages.size()) - 1; i >= 0; i--) {
         const Message& m = messages[i];
         if (m.role == Role::User || IsAgentCompactionNote(m)) continue;
-        if (turn.provider.kind == "codex" && m.role == Role::Tool && m.providerId == turn.provider.id) continue;
+        if ((turn.provider.kind == "codex" || turn.provider.kind == "antigravity") && m.role == Role::Tool &&
+            m.providerId == turn.provider.id) continue;
         if (m.role == Role::Assistant && m.providerId == turn.provider.id) {
-            for (const char* kind : {"claude_code", "codex", "freebuff"}) {
+            for (const char* kind : {"claude_code", "codex", "freebuff", "antigravity"}) {
                 if (auto pd = m.providerData.find(kind); pd != m.providerData.end() && pd->is_object()) {
                     for (const char* key : {"session_id", "thread_id"}) {
                         if (auto id = pd->find(key); id != pd->end() && id->is_string()) agent.resumeSession = id->get<std::string>();
@@ -290,7 +292,7 @@ void ChatRunner::RunAgentTurn(ChatTurn turn, Provider& provider) {
         if (queued.empty()) break;
         const size_t firstQueued = plan.start || !plan.feedback.empty() ? 1 : 0;
         for (size_t i = firstQueued; i < queued.size(); ++i) callbacks.onQueuedDelivered(queued[i]);
-        for (const char* kind : {"claude_code", "codex", "freebuff"}) {
+        for (const char* kind : {"claude_code", "codex", "freebuff", "antigravity"}) {
             if (auto pd = result.providerData.find(kind); pd != result.providerData.end() && pd->is_object()) {
                 for (const char* key : {"session_id", "thread_id"}) {
                     if (auto id = pd->find(key); id != pd->end() && id->is_string() && !id->get<std::string>().empty()) {
@@ -299,7 +301,7 @@ void ChatRunner::RunAgentTurn(ChatTurn turn, Provider& provider) {
                 }
             }
         }
-        if (turn.provider.kind == "codex" && !agent.resumeSession.empty()) {
+        if ((turn.provider.kind == "codex" || turn.provider.kind == "antigravity") && !agent.resumeSession.empty()) {
             // The server already has the earlier prompt, including any input it accepted mid-turn.
             agent.request.messages = std::move(queued);
         } else {
@@ -320,12 +322,14 @@ void ChatRunner::RunAgentTurn(ChatTurn turn, Provider& provider) {
 }
 
 void ChatRunner::RunTurn(ChatTurn turn) {
-    if (turn.provider.kind == "codex") {
-        if (!m_codex || m_codex->Config() != turn.provider) m_codex = CreateProvider(turn.provider);
-        RunAgentTurn(std::move(turn), *m_codex);
+    if (turn.provider.kind == "codex" || turn.provider.kind == "antigravity") {
+        if (!m_persistentAgent || m_persistentAgent->Config() != turn.provider) {
+            m_persistentAgent = CreateProvider(turn.provider);
+        }
+        RunAgentTurn(std::move(turn), *m_persistentAgent);
         return;
     }
-    m_codex.reset();
+    m_persistentAgent.reset();
     std::unique_ptr<Provider> provider = CreateProvider(turn.provider);
     if (provider->IsAgent()) {
         RunAgentTurn(std::move(turn), *provider);

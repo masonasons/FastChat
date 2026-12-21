@@ -682,6 +682,188 @@ static bool PseudoTerminalWorks() {
     return false;
 }
 
+static void TestAntigravity(const std::string& root) {
+    std::cout << "Antigravity ACP:\n";
+    const std::string testsDir = PathToUtf8(fs::path(__FILE__).parent_path());
+#ifdef _WIN32
+    const std::string agyProgram = JoinPath(testsDir, "fake_agy.cmd");
+#else
+    const std::string agyProgram = JoinPath(testsDir, "fake_agy.py");
+#endif
+    ProviderConfig agy;
+    agy.id = "agy";
+    agy.kind = "antigravity";
+    agy.name = "Antigravity (agy)";
+    agy.baseUrl = agyProgram;
+
+    // 1. Clean base models + per-model effort levels + quota reporting
+    {
+        auto provider = CreateProvider(agy);
+        std::vector<ModelInfo> models;
+        std::string error;
+        CHECK(provider->ListModels(models, error, nullptr));
+        CHECK_EQ(models.size(), size_t{3});
+        if (models.size() == 3) {
+            CHECK_EQ(models[0].id, std::string("gemini-4-neon"));
+            CHECK_EQ(models[0].name, std::string("Gemini Neon"));
+            CHECK(EffortLevelsFor("antigravity", models[0].id, &models[0]) ==
+                  std::vector<std::string>({"low", "medium", "high", "xhigh"}));
+            CHECK_EQ(models[1].id, std::string("gemini-4-carbon"));
+            CHECK(EffortLevelsFor("antigravity", models[1].id, &models[1]) ==
+                  std::vector<std::string>({"low", "medium", "high"}));
+            CHECK_EQ(models[2].id, std::string("gemini-pro-orchestrator-neon"));
+            CHECK(EffortLevelsFor("antigravity", models[2].id, &models[2]).empty());
+        }
+        AccountInfo info = provider->GetAccountInfo(nullptr);
+        CHECK(info.ok);
+        CHECK(info.summary.find("80%") != std::string::npos && info.summary.find("90%") != std::string::npos);
+        CHECK(std::any_of(info.lines.begin(), info.lines.end(), [](const auto& line) {
+            return line.first == "Gemini Models (7 days)" && line.second.find("90%") != std::string::npos;
+        }));
+    }
+
+    // 2. Workspaces, sessions, preview, and continuing an existing session
+    {
+        std::string error;
+        auto workspaces = ListAntigravityWorkspaces(agy, error);
+        CHECK(error.empty() && workspaces.size() == 2);
+        auto wsSessions = ListAntigravitySessions(agy, root, true, error);
+        CHECK(error.empty() && wsSessions.size() == 1 && wsSessions[0].first == "earlier-agy-sess");
+        auto allSessions = ListAntigravitySessions(agy, root, false, error);
+        CHECK(error.empty() && allSessions.size() == 2);
+        std::string preview = PreviewAntigravitySession(agy, root, "earlier-agy-sess", error);
+        CHECK(error.empty() && preview == "You\nEarlier agy question\n\nAntigravity\nEarlier agy answer");
+
+        ConversationSettings settings;
+        settings.antigravitySourceSession = "earlier-agy-sess";
+        CHECK_EQ(ConversationSettingsFromJson(ConversationSettingsToJson(settings)).antigravitySourceSession,
+                 std::string("earlier-agy-sess"));
+
+        std::mutex mutex;
+        std::deque<std::function<void()>> queue;
+        auto runner = std::make_shared<ChatRunner>([&](std::function<void()> fn) {
+            std::lock_guard<std::mutex> lock(mutex);
+            queue.push_back(std::move(fn));
+        });
+        TestListener listener;
+        runner->SetListener(&listener);
+        ChatTurn turn;
+        turn.provider = agy;
+        turn.request.model = "gemini-4-carbon";
+        turn.request.reasoningEffort = "medium";
+        turn.agentMode = "accept-edits";
+        turn.tools = true;
+        turn.toolContext.root = root;
+        turn.antigravitySourceSession = "earlier-agy-sess";
+        Message user;
+        user.role = Role::User;
+        user.content = "Continue please";
+        turn.request.messages = {user};
+        runner->Start(turn);
+        for (int i = 0; i < 3000 && !listener.finished; i++) {
+            std::deque<std::function<void()>> work;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                work.swap(queue);
+            }
+            for (auto& fn : work) fn();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        runner->SetListener(nullptr);
+        CHECK(listener.outcome == ChatListener::Outcome::Done);
+        CHECK(listener.text.find("Resumed earlier-agy-sess") != std::string::npos);
+        CHECK(listener.reasoning.find("model=gemini-4-carbon effort=medium mode=accept-edits") != std::string::npos);
+        CHECK(!listener.messages.empty());
+        if (!listener.messages.empty()) {
+            CHECK_EQ(listener.messages.back().providerData["antigravity"].value("session_id", ""),
+                     std::string("earlier-agy-sess"));
+            CHECK_EQ(listener.messages.back().usage.inputTokens, int64_t{1000});
+            CHECK_EQ(listener.messages.back().usage.cachedInputTokens, int64_t{800});
+            CHECK_EQ(listener.messages.back().usage.outputTokens, int64_t{40});
+            CHECK_EQ(listener.messages.back().usage.reasoningTokens, int64_t{15});
+        }
+    }
+
+    // 3. Code turn: approved command, denied command, and resume
+    {
+        std::cout << "  antigravity: approved and denied commands\n";
+        TestListener ok = RunAgentTurn(agy, {}, "Please run command now", true, true, root);
+        CHECK(ok.outcome == ChatListener::Outcome::Done);
+        CHECK_EQ(ok.approvals.size(), size_t{1});
+        CHECK_EQ(ok.messages.size(), size_t{3});
+        if (ok.messages.size() == 3) {
+            CHECK_EQ(ok.messages[0].toolCalls[0].name, std::string("run_command"));
+            CHECK(!ok.messages[1].toolError);
+            CHECK_EQ(Trim(ok.messages[1].content), std::string("hi"));
+            CHECK_EQ(ok.messages[2].content, std::string("Command succeeded."));
+        }
+
+        TestListener denied = RunAgentTurn(agy, {}, "Please run command now", true, false, root);
+        CHECK(denied.outcome == ChatListener::Outcome::Done);
+        CHECK_EQ(denied.messages.size(), size_t{3});
+        if (denied.messages.size() == 3) {
+            CHECK(denied.messages[1].toolError);
+            CHECK_EQ(denied.messages[2].content, std::string("Command denied."));
+        }
+
+        TestListener resumed = RunAgentTurn(agy, ok.messages, "Follow up", true, true, root);
+        CHECK(resumed.outcome == ChatListener::Outcome::Done);
+        CHECK(resumed.text.find("Resumed agy-sess-1") != std::string::npos);
+    }
+
+    // 4. Plain chat mode: sandboxed, refuses commands, allows web lookup when webTools=true
+    {
+        std::cout << "  antigravity: chat sandbox and web lookup\n";
+        TestListener chatCmd = RunAgentTurn(agy, {}, "Please run command now", false, true, root);
+        CHECK(chatCmd.outcome == ChatListener::Outcome::Done);
+        CHECK(chatCmd.approvals.empty());
+        CHECK(chatCmd.reasoning.find("sandbox") != std::string::npos);
+        CHECK(chatCmd.text.find("Command denied.") != std::string::npos);
+
+        auto provider = CreateProvider(agy);
+        AgentTurn webTurn;
+        webTurn.tools = false;
+        webTurn.webTools = true;
+        webTurn.request.model = "gemini-4-neon";
+        Message u;
+        u.role = Role::User;
+        u.content = "Do a web lookup";
+        webTurn.request.messages = {u};
+        AgentCallbacks cb;
+        ChatResult webRes = provider->RunAgent(webTurn, cb, nullptr);
+        CHECK(webRes.ok && webRes.text.find("Web allowed.") != std::string::npos);
+
+        // Image attachment inline block
+        AgentTurn imgTurn;
+        imgTurn.tools = false;
+        imgTurn.request.model = "gemini-4-neon";
+        Message iu;
+        iu.role = Role::User;
+        iu.content = "Describe image";
+        iu.images.push_back({"image/png", "iVBORw0KGgo=", "pic.png"});
+        imgTurn.request.messages = {iu};
+        ChatResult imgRes = provider->RunAgent(imgTurn, cb, nullptr);
+        CHECK(imgRes.ok && imgRes.text.find("Images=1:image/png.") != std::string::npos);
+
+        // Cancellation via session/cancel
+        AgentTurn cancelTurn;
+        cancelTurn.tools = true;
+        cancelTurn.folder = root;
+        Message cu;
+        cu.role = Role::User;
+        cu.content = "wait for cancel";
+        cancelTurn.request.messages = {cu};
+        std::atomic<bool> stop{false};
+        std::thread stopper([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            stop.store(true);
+        });
+        ChatResult cancelRes = provider->RunAgent(cancelTurn, cb, &stop);
+        stopper.join();
+        CHECK(cancelRes.cancelled && !cancelRes.ok);
+    }
+}
+
 static void TestCodex(const std::string& root) {
     std::cout << "Codex App Server:\n";
     const std::string testsDir = PathToUtf8(fs::path(__FILE__).parent_path());
@@ -981,6 +1163,7 @@ static void TestAgents(const std::string& root) {
     for (const auto& m : run.messages) CHECK(m.content.find("SUBAGENT") == std::string::npos);
 
     TestCodex(root);
+    TestAntigravity(root);
 
     // Freebuff's models come out of its own catalog, read from the program.
     {
@@ -2798,6 +2981,15 @@ int main(int argc, char** argv) {
         std::cout << g_checks << " checks, " << g_failures << " failed\n";
         return g_failures ? 1 : 0;
     }
+    if (argc == 2 && std::string_view(argv[1]) == "--antigravity") {
+        std::string root = JoinPath(dir, "project");
+        fs::create_directories(PathFromUtf8(root));
+        TestAntigravity(root);
+        std::error_code ec;
+        fs::remove_all(PathFromUtf8(dir), ec);
+        std::cout << g_checks << " checks, " << g_failures << " failed\n";
+        return g_failures ? 1 : 0;
+    }
 
     std::cout << "Prism backends:";
     bool oneCore = false;
@@ -2921,6 +3113,41 @@ int main(int argc, char** argv) {
 #elif defined(__linux__)
     TestDesktopLinux();
 #endif
+
+    // The real Antigravity CLI, when asked for (it uses the account it is logged in with).
+    if (const char* real = std::getenv("FASTCHAT_REAL_AGY"); real && *real) {
+        std::cout << "Real Antigravity CLI:\n";
+        ProviderConfig agy;
+        agy.id = "real-agy";
+        agy.kind = "antigravity";
+        agy.name = "Antigravity (agy)";
+        auto provider = CreateProvider(agy);
+        std::vector<ModelInfo> models;
+        std::string err;
+        CHECK(provider->ListModels(models, err, nullptr) && !models.empty());
+        std::cout << "  models: " << models.size() << " base models (first: "
+                  << (models.empty() ? "" : models[0].id) << ")\n";
+        AccountInfo acct = provider->GetAccountInfo(nullptr);
+        CHECK(acct.ok);
+        std::cout << "  usage: " << acct.summary << "\n";
+        std::string folder = JoinPath(dir, "real-agy");
+        fs::create_directories(PathFromUtf8(folder));
+        AgentTurn turn;
+        turn.tools = false;
+        turn.folder = folder;
+        turn.request.model = "gemini-4-hydrogen";
+        turn.request.reasoningEffort = "low";
+        Message u;
+        u.role = Role::User;
+        u.content = "Reply with just the word pong.";
+        turn.request.messages = {u};
+        AgentCallbacks cb;
+        ChatResult pong = provider->RunAgent(turn, cb, nullptr);
+        if (!pong.error.empty()) std::cerr << "    error: " << pong.error << "\n";
+        CHECK(pong.ok);
+        CHECK(ToLower(pong.text).find("pong") != std::string::npos);
+        std::cout << "  chat: " << OneLine(pong.text, 80) << "\n";
+    }
 
     // The real Claude Code, when asked for (it uses the account it is logged in with).
     if (const char* real = std::getenv("FASTCHAT_REAL_CLAUDE"); real && *real) {

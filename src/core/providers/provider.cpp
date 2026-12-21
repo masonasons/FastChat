@@ -128,6 +128,10 @@ const std::vector<ProviderKindInfo>& ProviderKinds() {
         {"freebuff", "Freebuff CLI", ApiStyle::Freebuff, "", false, false, "", "https://freebuff.com/cli", "",
          "Freebuff's coding agent, run on this computer with your Freebuff login in its own terminal interface, in "
          "the background, the way BlindPilot drives it. In code conversations it may edit files in the folder." },
+        {"antigravity", "Antigravity (agy)", ApiStyle::Antigravity, "", false, false, "", "https://antigravity.google",
+         "default",
+         "Google Antigravity's coding agent, run on this computer over ACP with your agy login. In code conversations "
+         "it uses its own tools and rules; FastChat asks before edits and commands according to your permission mode."},
         {"openai_compatible", "Other OpenAI-compatible service", ApiStyle::OpenAI, "http://localhost:1234/v1", false,
          false, "", "", "", "Any service with an OpenAI-style chat completions API: LM Studio, vLLM, llama.cpp, LiteLLM..."},
     };
@@ -155,6 +159,10 @@ std::vector<std::string> EffortLevelsFor(const std::string& providerKind, const 
     if (style == ApiStyle::ClaudeCode) return {"low", "medium", "high", "xhigh", "max"};  // "none" would be low
     if (style == ApiStyle::Codex) return {"none", "low", "medium", "high", "xhigh"};       // max would be xhigh
     if (style == ApiStyle::Freebuff) return {};  // its models pick their own thinking
+    if (style == ApiStyle::Antigravity) {
+        if (info && !info->id.empty()) return info->effortLevels;
+        return {"low", "medium", "high", "xhigh"};
+    }
     // A model the provider says does not think has nothing to set.
     if (info && !info->id.empty() && !info->reasoning) return {};
     switch (style) {
@@ -502,6 +510,7 @@ std::unique_ptr<Provider> CreateProvider(const ProviderConfig& config) {
         case ApiStyle::ClaudeCode: return CreateClaudeCodeProvider(config);
         case ApiStyle::Codex: return CreateCodexProvider(config);
         case ApiStyle::Freebuff: return CreateFreebuffProvider(config);
+        case ApiStyle::Antigravity: return CreateAntigravityProvider(config);
         case ApiStyle::OpenAI: break;
     }
     return CreateOpenAIProvider(config);

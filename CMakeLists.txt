@@ -214,6 +214,7 @@ set(FASTCHAT_CORE_SOURCES
     src/core/providers/claude_code.cpp
     src/core/providers/codex.cpp
     src/core/providers/freebuff.cpp
+    src/core/providers/antigravity.cpp
 )
 if(WIN32)
     list(APPEND FASTCHAT_CORE_SOURCES

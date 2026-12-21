@@ -46,6 +46,7 @@ struct NewConversationChoice {
     std::string providerId;  // empty: default
     std::string model;
     std::string codexSourceThread;
+    std::string antigravitySourceSession;
 };
 bool AskNewConversation(wxWindow* parent, NewConversationChoice& out);
 
