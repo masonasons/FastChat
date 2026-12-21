@@ -1,0 +1,538 @@
+#include "ui/remote_window.h"
+#include "ui/conversation_frame.h"
+#include "ui/main_frame.h"
+#include "ui/remote_host.h"
+#include "ui/ui_util.h"
+#include "core/brynify.h"
+#include "core/remote.h"
+#include "core/settings.h"
+#include "core/speech.h"
+#include "core/util.h"
+
+#include <wx/weakref.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <map>
+#include <thread>
+
+namespace {
+
+enum {
+    ID_SIGN_IN = wxID_HIGHEST + 300,
+    ID_REGISTER,
+    ID_OPEN,
+    ID_REFRESH,
+    ID_SIGN_OUT,
+    ID_CLOSE_WINDOW,
+};
+
+class RemoteWindow;
+wxWeakRef<RemoteWindow> g_window;
+// Conversations from other computers open here, by "device/conversation".
+std::map<std::string, wxWeakRef<ConversationFrame>> g_remoteFrames;
+
+// "2026-12-20T10:00:00Z" as seconds since 1970 (0 if it is not that).
+int64_t ParseUtc(const std::string& iso) {
+    std::tm t{};
+    if (std::sscanf(iso.c_str(), "%d-%d-%dT%d:%d:%d", &t.tm_year, &t.tm_mon, &t.tm_mday, &t.tm_hour, &t.tm_min, &t.tm_sec) != 6)
+        return 0;
+    t.tm_year -= 1900;
+    t.tm_mon -= 1;
+#ifdef _WIN32
+    return static_cast<int64_t>(_mkgmtime(&t));
+#else
+    return static_cast<int64_t>(timegm(&t));
+#endif
+}
+
+std::string PlatformName(const std::string& p) {
+    if (p == "windows") return "Windows";
+    if (p == "mac") return "Mac";
+    if (p == "linux") return "Linux";
+    return p;
+}
+
+// Change a list's rows to `rows` with as little as possible changing (a screen
+// reader reads again whatever row changes under it), then select `select`.
+void SetRows(wxListBox* list, const std::vector<std::string>& rows, int select) {
+    bool frozen = false;
+    auto freeze = [&]() {
+        if (!frozen) list->Freeze();
+        frozen = true;
+    };
+    unsigned count = list->GetCount();
+    for (unsigned i = 0; i < rows.size(); i++) {
+        wxString text = U(rows[i]);
+        if (i < count) {
+            if (list->GetString(i) != text) {
+                freeze();
+                list->SetString(i, text);
+            }
+        } else {
+            freeze();
+            list->Append(text);
+        }
+    }
+    while (list->GetCount() > rows.size()) {
+        freeze();
+        list->Delete(list->GetCount() - 1);
+    }
+    if (select >= 0 && select < static_cast<int>(list->GetCount()) && list->GetSelection() != select) list->SetSelection(select);
+    if (frozen) list->Thaw();
+}
+
+class RemoteWindow : public wxFrame {
+public:
+    explicit RemoteWindow(MainFrame* main)
+        : wxFrame(nullptr, wxID_ANY, "Remote sessions - FastChat", wxDefaultPosition, wxSize(720, 560)), m_main(main),
+          m_timer(this) {
+        auto* top = new wxBoxSizer(wxVERTICAL);
+        BuildSignedOut();
+        BuildSignedIn();
+        top->Add(m_out, 1, wxEXPAND);
+        top->Add(m_in, 1, wxEXPAND);
+        SetSizer(top);
+        CreateReadableStatusBar(this, 1);
+
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { SignIn(); }, ID_SIGN_IN);
+        Bind(wxEVT_BUTTON, [](wxCommandEvent&) { wxLaunchDefaultBrowser(U(BrynifyRegisterUrl())); }, ID_REGISTER);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { OpenSelected(); }, ID_OPEN);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { RefreshDevices(true); }, ID_REFRESH);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { SignOut(); }, ID_SIGN_OUT);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Close(); }, ID_CLOSE_WINDOW);
+        Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
+            if (e.GetKeyCode() == WXK_ESCAPE && !e.HasAnyModifiers()) {
+                Close();
+                return;
+            }
+            if (e.GetKeyCode() == WXK_F5 && !e.HasAnyModifiers() && AppSettings().remote.SignedIn()) {
+                RefreshDevices(true);
+                return;
+            }
+            e.Skip();
+        });
+        Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+            // Keep the lists current while the window is in use.
+            if (IsShown() && !IsIconized() && AppSettings().remote.SignedIn()) RefreshDevices(false);
+        });
+        Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
+            m_timer.Stop();
+            AppRemoteHost().onStateChanged = nullptr;
+            e.Skip();
+        });
+        AppRemoteHost().onStateChanged = [this]() { ShowHostState(); };
+        m_timer.Start(15000);
+        ShowState();
+    }
+
+    void ShowState() {
+        bool in = AppSettings().remote.SignedIn();
+        m_out->Show(!in);
+        m_in->Show(in);
+        Layout();
+        if (in) {
+            const RemoteSettings& r = AppSettings().remote;
+            m_who->SetLabel("Signed in to Brynify as " + U(r.username) + ". This computer is " + U(RemoteDeviceName()) + ".");
+            m_name->ChangeValue(U(r.deviceName));
+            m_name->SetHint(U(RemoteDeviceName()));
+            m_host->SetValue(r.host);
+            ShowHostState();
+            m_devices->SetFocus();
+            RefreshDevices(true);
+        } else {
+            SetStatusText("Not signed in");
+            if (!AppSettings().remote.username.empty()) m_user->ChangeValue(U(AppSettings().remote.username));
+            (m_user->IsEmpty() ? m_user : m_password)->SetFocus();
+        }
+    }
+
+private:
+    void BuildSignedOut() {
+        m_out = new wxPanel(this);
+        auto* s = new wxBoxSizer(wxVERTICAL);
+        auto* intro = new wxStaticText(m_out, wxID_ANY,
+                                       "Sign in with your Brynify account to reach FastChat on your other computers: see their "
+                                       "conversations, write in them, stop responses, and answer approvals. Sign in the same way "
+                                       "on each computer.");
+        intro->Wrap(640);
+        s->Add(intro, 0, wxALL, 10);
+        m_user = new wxTextCtrl(m_out, wxID_ANY);
+        s->Add(LabeledRow(m_out, "&Username or email:", m_user), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        m_password = new wxTextCtrl(m_out, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxTE_PASSWORD | wxTE_PROCESS_ENTER);
+        s->Add(LabeledRow(m_out, "&Password:", m_password), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 10);
+        m_password->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) { SignIn(); });
+        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+        m_signIn = new wxButton(m_out, ID_SIGN_IN, "&Sign in");
+        buttons->Add(m_signIn, 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_out, ID_REGISTER, "Create an &account..."), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_out, ID_CLOSE_WINDOW, "Clos&e"), 0);
+        s->Add(buttons, 0, wxALL, 10);
+        m_out->SetSizer(s);
+    }
+
+    void BuildSignedIn() {
+        m_in = new wxPanel(this);
+        auto* s = new wxBoxSizer(wxVERTICAL);
+        m_who = new wxStaticText(m_in, wxID_ANY, "");
+        s->Add(m_who, 0, wxALL, 8);
+        m_name = new wxTextCtrl(m_in, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxTE_PROCESS_ENTER);
+        s->Add(LabeledRow(m_in, "This computer's &name:", m_name), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
+        m_name->Bind(wxEVT_TEXT_ENTER, [this](wxCommandEvent&) { SaveName(); });
+        m_name->Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent& e) {
+            SaveName();
+            e.Skip();
+        });
+        m_host = new wxCheckBox(m_in, wxID_ANY, "&Let my other computers see and control this computer's conversations");
+        s->Add(m_host, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
+        m_host->Bind(wxEVT_CHECKBOX, [this](wxCommandEvent&) { SetHosting(m_host->GetValue()); });
+        m_hostState = new wxStaticText(m_in, wxID_ANY, "");
+        s->Add(m_hostState, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
+
+        s->Add(new wxStaticText(m_in, wxID_ANY, "Your other co&mputers:"), 0, wxLEFT | wxRIGHT, 8);
+        m_devices = new wxListBox(m_in, wxID_ANY, wxDefaultPosition, wxSize(-1, 90), 0, nullptr, wxLB_SINGLE);
+        s->Add(m_devices, 0, wxEXPAND | wxALL, 8);
+        m_devices->Bind(wxEVT_LISTBOX, [this](wxCommandEvent&) { RefreshConversations(true); });
+        m_devices->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
+            if ((e.GetKeyCode() == WXK_RETURN || e.GetKeyCode() == WXK_NUMPAD_ENTER) && m_convs->GetCount() > 0) {
+                m_convs->SetFocus();
+                if (m_convs->GetSelection() < 0) m_convs->SetSelection(0);
+                return;
+            }
+            e.Skip();
+        });
+
+        s->Add(new wxStaticText(m_in, wxID_ANY, "Con&versations on that computer:"), 0, wxLEFT | wxRIGHT, 8);
+        m_convs = new wxListBox(m_in, wxID_ANY, wxDefaultPosition, wxDefaultSize, 0, nullptr, wxLB_SINGLE);
+        s->Add(m_convs, 1, wxEXPAND | wxALL, 8);
+        m_convs->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) { OpenSelected(); });
+        m_convs->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
+            if (e.GetKeyCode() == WXK_RETURN || e.GetKeyCode() == WXK_NUMPAD_ENTER) {
+                OpenSelected();
+                return;
+            }
+            e.Skip();
+        });
+
+        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+        buttons->Add(new wxButton(m_in, ID_OPEN, "&Open"), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_in, ID_REFRESH, "&Refresh"), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_in, ID_SIGN_OUT, "Sign o&ut"), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_in, ID_CLOSE_WINDOW, "Clos&e"), 0);
+        s->Add(buttons, 0, wxALL, 8);
+        m_in->SetSizer(s);
+    }
+
+    void ShowHostState() {
+        const RemoteSettings& r = AppSettings().remote;
+        std::string state = !r.host ? std::string("Your other computers cannot reach this one.") : AppRemoteHost().State() + ".";
+        m_hostState->SetLabel(U(state));
+        SetStatusText(U(state));
+        if (!AppSettings().remote.SignedIn() && m_in->IsShown()) ShowState();  // the sign-in ended
+    }
+
+    // ---- Signing in and out ----
+
+    void SignIn() {
+        std::string user = Trim(S(m_user->GetValue()));
+        std::string password = S(m_password->GetValue());
+        if (user.empty() || password.empty()) {
+            ShowError(this, "Enter your Brynify username (or email) and password.", "Sign in");
+            (user.empty() ? m_user : m_password)->SetFocus();
+            return;
+        }
+        m_signIn->Disable();
+        SetStatusText("Signing in...");
+        AppSpeech().Announce("Signing in");
+        struct Result {
+            BrynifyResult r;
+            std::string token;
+        };
+        RunInBackground<Result>(
+            this,
+            [user, password]() {
+                BrynifyClient client;
+                Result out;
+                out.r = client.Login(user, password);
+                out.token = client.Token();
+                return out;
+            },
+            [this](Result out) {
+                m_signIn->Enable();
+                if (!out.r.ok) {
+                    SetStatusText("Not signed in");
+                    ShowError(this, "You are not signed in. " + U(out.r.error), "Sign in");
+                    m_password->SetFocus();
+                    m_password->SelectAll();
+                    return;
+                }
+                RemoteSettings& r = AppSettings().remote;
+                r.username = JsonStr(out.r.data, "username", Trim(S(m_user->GetValue())));
+                r.token = out.token;
+                if (r.deviceId.empty()) r.deviceId = NewId();
+                AppSettings().Save();
+                m_password->Clear();
+                AppRemoteHost().Apply();
+                AppSpeech().Announce("Signed in as " + r.username);
+                ShowState();
+            });
+    }
+
+    void SignOut() {
+        if (!AskYesNo(this, "Sign out of Brynify on this computer? Your other computers will not see it until you sign in again.",
+                      "Sign out")) {
+            return;
+        }
+        BrynifyClient client = MakeRemoteClient();
+        std::string device = AppSettings().remote.deviceId;
+        // Off the list of devices, then signed out, in the background.
+        std::thread([client, device]() {
+            if (!device.empty()) client.ForgetDevice(device);
+            client.Logout();
+        }).detach();
+        AppSettings().remote.token.clear();
+        AppSettings().Save();
+        AppRemoteHost().Apply();
+        CloseRemoteConversations();
+        m_deviceRows.clear();
+        m_convRows.clear();
+        m_devices->Clear();
+        m_convs->Clear();
+        AppSpeech().Announce("Signed out");
+        ShowState();
+    }
+
+    void SaveName() {
+        RemoteSettings& r = AppSettings().remote;
+        std::string name = Trim(S(m_name->GetValue()));
+        if (name == r.deviceName) return;
+        r.deviceName = name;
+        AppSettings().Save();
+        AppRemoteHost().Apply();  // registers again, under the new name
+        m_who->SetLabel("Signed in to Brynify as " + U(r.username) + ". This computer is " + U(RemoteDeviceName()) + ".");
+    }
+
+    void SetHosting(bool on) {
+        RemoteSettings& r = AppSettings().remote;
+        if (r.host == on) return;
+        if (!on) {
+            // Off the list the others see, too.
+            BrynifyClient client = MakeRemoteClient();
+            std::string device = r.deviceId;
+            std::thread([client, device]() { client.ForgetDevice(device); }).detach();
+        }
+        r.host = on;
+        AppSettings().Save();
+        AppRemoteHost().Apply();
+        ShowHostState();
+    }
+
+    // ---- The other computers and their conversations ----
+
+    std::string SelectedDevice() const {
+        int i = m_devices->GetSelection();
+        return i >= 0 && i < static_cast<int>(m_deviceRows.size()) ? JsonStr(m_deviceRows[i], "device_id") : std::string();
+    }
+
+    void RefreshDevices(bool andConversations) {
+        if (m_loadingDevices) return;
+        m_loadingDevices = true;
+        BrynifyClient client = MakeRemoteClient();
+        std::string thisDevice = AppSettings().remote.deviceId;
+        RunInBackground<BrynifyResult>(
+            this, [client]() { return client.Devices(); },
+            [this, andConversations, thisDevice](BrynifyResult r) {
+                m_loadingDevices = false;
+                if (!AppSettings().remote.SignedIn()) return;
+                if (!r.ok) {
+                    if (r.SignedOut()) {
+                        AppSettings().remote.token.clear();
+                        AppSettings().Save();
+                        AppRemoteHost().Apply();
+                        ShowError(this, U(r.error), "Remote sessions");
+                        ShowState();
+                        return;
+                    }
+                    SetStatusText("Could not list your computers: " + U(r.error));
+                    return;
+                }
+                std::string selected = SelectedDevice();
+                std::vector<json> rows;
+                if (auto it = r.data.find("devices"); it != r.data.end() && it->is_array()) {
+                    for (const auto& d : *it) {
+                        if (JsonStr(d, "device_id") == thisDevice) continue;
+                        rows.push_back(d);
+                    }
+                }
+                // Online ones first.
+                std::stable_sort(rows.begin(), rows.end(),
+                                 [](const json& a, const json& b) { return JsonBool(a, "online") && !JsonBool(b, "online"); });
+                std::vector<std::string> lines;
+                int select = rows.empty() ? -1 : 0;
+                for (size_t i = 0; i < rows.size(); i++) {
+                    const json& d = rows[i];
+                    std::string line = JsonStr(d, "name", JsonStr(d, "device_id"));
+                    if (std::string p = PlatformName(JsonStr(d, "platform")); !p.empty()) line += ", " + p;
+                    if (JsonBool(d, "online")) {
+                        line += ", online";
+                    } else {
+                        int64_t seen = ParseUtc(JsonStr(d, "last_seen_at"));
+                        line += ", offline" + (seen ? ", last seen " + FormatAgo(seen, NowSeconds()) : std::string());
+                    }
+                    lines.push_back(line);
+                    if (JsonStr(d, "device_id") == selected) select = static_cast<int>(i);
+                }
+                if (lines.empty()) lines.push_back("None yet. Sign in to FastChat with this account on your other computers.");
+                m_deviceRows = rows;
+                SetRows(m_devices, lines, select);
+                bool deviceChanged = SelectedDevice() != selected;
+                if (andConversations || deviceChanged) RefreshConversations(deviceChanged);
+                else RefreshConversations(false);
+            });
+    }
+
+    void RefreshConversations(bool fresh) {
+        std::string device = SelectedDevice();
+        int index = m_devices->GetSelection();
+        if (device.empty()) {
+            m_convRows.clear();
+            m_convs->Clear();
+            return;
+        }
+        const json& d = m_deviceRows[index];
+        std::string name = JsonStr(d, "name", device);
+        if (fresh) {
+            m_convRows.clear();
+            SetRows(m_convs, {"Loading..."}, -1);
+        }
+        if (!JsonBool(d, "online")) {
+            m_convRows.clear();
+            SetRows(m_convs, {name + " is offline. FastChat must be running there, signed in, and letting your other computers in."}, 0);
+            return;
+        }
+        if (m_loadingConvs) return;
+        m_loadingConvs = true;
+        int generation = ++m_convGeneration;
+        BrynifyClient client = MakeRemoteClient();
+        RunInBackground<BrynifyResult>(
+            this, [client, device]() { return client.Ask(device, remote::kList, json::object(), 20); },
+            [this, device, name, generation](BrynifyResult r) {
+                m_loadingConvs = false;
+                if (generation != m_convGeneration || device != SelectedDevice()) {
+                    RefreshConversations(false);  // the computer chosen changed meanwhile
+                    return;
+                }
+                if (!r.ok) {
+                    m_convRows.clear();
+                    SetRows(m_convs, {name + " did not answer: " + r.error}, 0);
+                    return;
+                }
+                int64_t selected = 0;
+                if (int i = m_convs->GetSelection(); i >= 0 && i < static_cast<int>(m_convRows.size()))
+                    selected = JsonInt(m_convRows[i], "id");
+                std::vector<json> rows;
+                std::vector<std::string> lines;
+                int select = -1;
+                if (auto it = r.data.find("conversations"); it != r.data.end() && it->is_array()) {
+                    for (const auto& c : *it) {
+                        ConversationType type = ConversationTypeFromKey(JsonStr(c, "type", "chat"));
+                        std::string title = JsonStr(c, "title");
+                        if (title.empty()) {
+                            std::string folder = JsonStr(c, "folder");
+                            title = type == ConversationType::Code && !folder.empty()
+                                        ? PathToUtf8(PathFromUtf8(folder).filename()) + " (code)"
+                                    : type == ConversationType::Computer ? std::string("Untitled computer use")
+                                    : type == ConversationType::Code     ? std::string("Untitled code conversation")
+                                                                         : std::string("Untitled chat");
+                        }
+                        std::string line = (JsonBool(c, "pinned") ? "Pinned: " : "") + title + ", " +
+                                            ConversationTypeName(type) + ", " + JsonStr(c, "model");
+                        if (JsonBool(c, "waiting")) line += ", waiting for an answer";
+                        else if (JsonBool(c, "busy")) line += ", responding";
+                        line += ", " + FormatRelativeTime(JsonInt(c, "updated")) + ", " +
+                                std::to_string(JsonInt(c, "count")) + " messages";
+                        if (JsonInt(c, "id") == selected) select = static_cast<int>(rows.size());
+                        rows.push_back(c);
+                        lines.push_back(line);
+                    }
+                }
+                if (lines.empty()) lines.push_back(name + " has no conversations yet.");
+                if (select < 0 && !rows.empty()) select = 0;
+                m_convRows = rows;
+                SetRows(m_convs, lines, select);
+                SetStatusText(U(std::to_string(rows.size()) + " conversations on " + name));
+            });
+    }
+
+    void OpenSelected() {
+        int i = m_convs->GetSelection();
+        int d = m_devices->GetSelection();
+        if (i < 0 || i >= static_cast<int>(m_convRows.size()) || d < 0 || d >= static_cast<int>(m_deviceRows.size())) return;
+        const json& c = m_convRows[i];
+        RemoteTarget t;
+        t.deviceId = JsonStr(m_deviceRows[d], "device_id");
+        t.deviceName = JsonStr(m_deviceRows[d], "name", t.deviceId);
+        t.conversationId = JsonInt(c, "id");
+        t.title = JsonStr(c, "title");
+        t.type = ConversationTypeFromKey(JsonStr(c, "type", "chat"));
+        std::string key = t.deviceId + "/" + std::to_string(t.conversationId);
+        if (auto it = g_remoteFrames.find(key); it != g_remoteFrames.end() && it->second) {
+            it->second->Iconize(false);
+            it->second->Raise();
+            it->second->Show();
+            return;
+        }
+        auto* frame = new ConversationFrame(m_main, t);
+        g_remoteFrames[key] = frame;
+        frame->Show();
+        frame->Raise();
+    }
+
+public:
+    static void CloseRemoteConversations() {
+        for (auto& [key, frame] : g_remoteFrames) {
+            if (frame) frame->Close(true);
+        }
+        g_remoteFrames.clear();
+    }
+
+private:
+    MainFrame* m_main;
+    wxTimer m_timer;
+    wxPanel* m_out = nullptr;
+    wxPanel* m_in = nullptr;
+    wxTextCtrl* m_user = nullptr;
+    wxTextCtrl* m_password = nullptr;
+    wxButton* m_signIn = nullptr;
+    wxStaticText* m_who = nullptr;
+    wxTextCtrl* m_name = nullptr;
+    wxCheckBox* m_host = nullptr;
+    wxStaticText* m_hostState = nullptr;
+    wxListBox* m_devices = nullptr;
+    wxListBox* m_convs = nullptr;
+    std::vector<json> m_deviceRows;
+    std::vector<json> m_convRows;
+    bool m_loadingDevices = false;
+    bool m_loadingConvs = false;
+    int m_convGeneration = 0;
+};
+
+}  // namespace
+
+void ShowRemoteWindow(MainFrame* main) {
+    if (g_window) {
+        g_window->Iconize(false);
+        g_window->Raise();
+        g_window->Show();
+        return;
+    }
+    g_window = new RemoteWindow(main);
+    g_window->Show();
+    g_window->Raise();
+}
+
+void CloseRemoteWindows() {
+    RemoteWindow::CloseRemoteConversations();
+    if (g_window) g_window->Close(true);
+}

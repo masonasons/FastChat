@@ -1,6 +1,7 @@
 #include "ui/main_frame.h"
 #include "ui/conversation_frame.h"
 #include "ui/dialogs.h"
+#include "ui/remote_window.h"
 #include "ui/ui_util.h"
 #include "core/conversation_import.h"
 #include "core/database.h"
@@ -33,6 +34,7 @@ enum {
     ID_SEARCH_FOCUS,
     ID_LIST_FOCUS,
     ID_CHECK_UPDATES,
+    ID_REMOTE,
 };
 
 // The stock id puts Settings in the application menu on the Mac (Command+Comma).
@@ -96,6 +98,7 @@ MainFrame::MainFrame() : wxFrame(nullptr, wxID_ANY, APP_NAME, wxDefaultPosition,
     Bind(wxEVT_MENU, &MainFrame::OnSettings, this, ID_SETTINGS);
     Bind(wxEVT_BUTTON, &MainFrame::OnSettings, this, ID_SETTINGS);
     Bind(wxEVT_MENU, &MainFrame::OnAccount, this, ID_ACCOUNT);
+    Bind(wxEVT_MENU, &MainFrame::OnRemote, this, ID_REMOTE);
     Bind(wxEVT_MENU, &MainFrame::OnAbout, this, wxID_ABOUT);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Close(); }, wxID_EXIT);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { m_search->SetFocus(); }, ID_SEARCH_FOCUS);
@@ -446,6 +449,26 @@ void MainFrame::OpenConversation(int64_t id) {
     frame->Raise();
 }
 
+ConversationFrame* MainFrame::FindOpen(int64_t id) const {
+    auto it = m_open.find(id);
+    return it == m_open.end() ? nullptr : it->second;
+}
+
+ConversationFrame* MainFrame::OpenConversationQuietly(int64_t id) {
+    if (ConversationFrame* open = FindOpen(id)) return open;
+    Conversation c;
+    if (!AppDatabase().GetConversation(id, c)) return nullptr;
+    auto* frame = new ConversationFrame(this, c, true);
+    m_open[id] = frame;
+    // Shown, so whoever is here sees it, but without taking the focus from them.
+    frame->ShowWithoutActivating();
+    return frame;
+}
+
+void MainFrame::OnRemote(wxCommandEvent&) {
+    ShowRemoteWindow(this);
+}
+
 void MainFrame::ConversationChanged(int64_t id) {
     RefreshList(SelectedId() ? SelectedId() : id);
 }
@@ -701,6 +724,7 @@ void MainFrame::OnClose(wxCloseEvent& e) {
     for (auto& [id, frame] : m_open) frames.push_back(frame);
     for (auto* f : frames) f->CloseSilently();
     m_open.clear();
+    CloseRemoteWindows();
     AppSettings().windowState["main"] = {{"w", GetSize().x}, {"h", GetSize().y}, {"maximized", IsMaximized()}};
     g_mainFrame = nullptr;
     e.Skip();

@@ -2,6 +2,7 @@
 
 #include "ui/dialogs.h"
 #include "ui/main_frame.h"
+#include "ui/remote_host.h"
 #include "ui/ui_util.h"
 #include "core/database.h"
 #include "core/notify.h"
@@ -76,7 +77,13 @@ public:
 #endif
 
         m_instance = std::make_unique<wxSingleInstanceChecker>();
-        if (m_instance->Create("FastChat-" + wxGetUserId()) && m_instance->IsAnotherRunning()) {
+        // One FastChat per data folder: a copy given its own (FASTCHAT_DATA_DIR,
+        // as the tests do) runs beside the usual one.
+        wxString instanceName = "FastChat-" + wxGetUserId();
+        if (const char* dataDir = std::getenv("FASTCHAT_DATA_DIR"); dataDir && *dataDir) {
+            instanceName += wxString::Format("-%zx", std::hash<std::string>{}(dataDir));
+        }
+        if (m_instance->Create(instanceName) && m_instance->IsAnotherRunning()) {
             wxMessageBox("FastChat is already running.", APP_NAME, wxOK | wxICON_INFORMATION);
             return false;
         }
@@ -100,6 +107,8 @@ public:
         }
         SetTopWindow(frame);
         frame->Show();
+        // Remote sessions: let the account's other computers in, if signed in and allowed.
+        AppRemoteHost().Apply();
 
         if (AppSettings().providers.empty()) {
             CallAfter([frame]() {
@@ -166,6 +175,7 @@ public:
         if (MainFrame* frame = GetMainFrame()) {
             (void)frame;
         }
+        AppRemoteHost().Shutdown();
         AppSettings().Save();
         AppSpeech().Shutdown();
         AppSound().Shutdown();

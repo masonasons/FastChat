@@ -13,6 +13,21 @@
 struct AgentQuestion;
 struct PlanDecision;
 
+// Lets a dialog that asks the user (an approval, a question, a plan) be
+// answered somewhere else instead - on another computer, in remote sessions.
+// While the dialog is open `dialog` is set; Close() ends it unanswered, and
+// `closed` then tells the caller to take the answer from elsewhere.
+struct PromptHandle {
+    wxDialog* dialog = nullptr;
+    bool closed = false;
+    bool Open() const { return dialog != nullptr; }
+    void Close() {
+        if (!dialog) return;
+        closed = true;
+        dialog->EndModal(wxID_CANCEL);
+    }
+};
+
 // Read-only text in a multiline box, for reading a message line by line,
 // account details, conversation information.
 void ShowTextDialog(wxWindow* parent, const wxString& title, const wxString& text,
@@ -51,7 +66,7 @@ bool EditConversationSettings(wxWindow* parent, Conversation& conversation);
 // and an answer in the user's own words). False if they chose not to answer;
 // otherwise one answer per question.
 bool AskAgentQuestions(wxWindow* parent, const wxString& asker, const std::vector<AgentQuestion>& questions,
-                       std::vector<std::string>& answers);
+                       std::vector<std::string>& answers, PromptHandle* handle = nullptr);
 
 // Asking before a command or another action runs: the question, then what it
 // is in a read-only box (focused, so it is read first). `allowAll`: the user
@@ -65,9 +80,14 @@ struct ApprovalRequest {
     wxString noLabel;     // "&Don't run"
     wxString rememberLabel = "Allow &everything without asking for the rest of this conversation";
 };
-bool AskToAllow(wxWindow* parent, const ApprovalRequest& request, bool& allowAll);
+bool AskToAllow(wxWindow* parent, const ApprovalRequest& request, bool& allowAll, PromptHandle* handle = nullptr);
+
+// Shows a dialog modally, open to being answered elsewhere through `handle`
+// (which may be null); returns what ShowModal does.
+int ShowPromptDialog(wxDialog& dlg, PromptHandle* handle);
 
 // A coding agent's plan (Claude Code's plan mode): start on it accepting
 // edits, start asking before edits, or keep planning (with what to change).
-PlanDecision AskPlanApproval(wxWindow* parent, const wxString& asker, const std::string& plan, bool codex = false);
+PlanDecision AskPlanApproval(wxWindow* parent, const wxString& asker, const std::string& plan, bool codex = false,
+                             PromptHandle* handle = nullptr);
 

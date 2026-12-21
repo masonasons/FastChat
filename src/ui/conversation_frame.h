@@ -4,10 +4,13 @@
 // button, and a status bar with the model, context size and cost.
 
 #include "core/attachments.h"
+#include "core/brynify.h"
 #include "core/chat_engine.h"
 #include "core/conversation.h"
 #include "core/notify.h"
+#include "core/remote.h"
 #include "ui/activity_window.h"
+#include "ui/dialogs.h"
 
 #include <wx/weakref.h>
 
@@ -19,10 +22,35 @@
 
 class MainFrame;
 
+// A conversation on another computer, shown and driven from this one (remote sessions).
+struct RemoteTarget {
+    std::string deviceId;
+    std::string deviceName;
+    int64_t conversationId = 0;
+    std::string title;
+    ConversationType type = ConversationType::Chat;
+};
+
 class ConversationFrame : public wxFrame, public ChatListener {
 public:
-    ConversationFrame(MainFrame* main, const Conversation& conversation);
+    // `quiet`: opened for another computer (remote sessions): it does not take the focus.
+    ConversationFrame(MainFrame* main, const Conversation& conversation, bool quiet = false);
+    // A conversation on another computer.
+    ConversationFrame(MainFrame* main, const RemoteTarget& target);
     ~ConversationFrame() override;
+
+    bool IsRemote() const { return m_remote; }
+    const RemoteTarget& Target() const { return m_target; }
+
+    // Remote sessions, on the computer the conversation is on: what another
+    // computer sees of it, and what it does to it.
+    remote::HostView RemoteView() const;
+    // False (with why) if it could not be sent; `queued`: it waits for the response running now.
+    bool RemoteSend(const std::string& text, bool& queued, std::string& error);
+    void RemoteStop();
+    // Answer the approval or question waiting here (`promptId`), as if answered
+    // in its dialog. False (with why) if it is not waiting any more.
+    bool RemoteAnswer(const std::string& promptId, const json& answer, std::string& error);
 
     void FocusInput();
     // A response (or compaction) is running.
@@ -79,6 +107,8 @@ private:
     int SelectedMessage() const;
 
     void Send();
+    // Send this text and these attachments (typed here, or from another computer).
+    bool SendText(const std::string& text, std::vector<Attachment> attachments);
     bool StartTurn(bool compactOnly = false);
     // Files to send with the next message (Attach files, pasting, dropping).
     void ChooseAttachments();
@@ -147,6 +177,25 @@ private:
     void OnCommand(wxCommandEvent& e);
     void OnCharHook(wxKeyEvent& e);
     void OnClose(wxCloseEvent& e);
+    void BuildWindow();
+
+    // Remote sessions, on the conversation's computer: an approval or question
+    // waiting here, which another computer may answer instead.
+    void BeginPrompt(json prompt);
+    void EndPrompt();
+    // Remote sessions, showing a conversation that is on another computer.
+    BrynifyClient RemoteClient() const;
+    void RemoteAsk(const std::string& action, json data, std::function<void(BrynifyResult)> done);
+    void RemoteWatch();
+    void ApplyRemote(const json& r);
+    void ShowRemotePrompt();
+    // Says so and returns true when this cannot be done to a conversation on another computer.
+    bool RemoteRefuses();
+    // Runs `then` (with the message's index) once its whole text is here:
+    // from another computer, long ones arrive cut.
+    void WithFullMessage(int index, std::function<void(int)> then);
+    // The main window, unless this is a conversation on another computer.
+    void TellMainChanged();
 
     MainFrame* m_main;
     Conversation m_conv;
@@ -192,4 +241,29 @@ private:
     bool m_stopHotkey = false;
     bool m_silentClose = false;
     int64_t m_lastCreditsCheck = 0;
+
+    // Remote sessions, on the conversation's computer
+    json m_hostPrompt;             // waiting for an answer here (null: nothing)
+    json m_remoteAnswer;           // the answer another computer gave it
+    PromptHandle m_promptHandle;   // the dialog asking it here
+    int64_t m_streamTurn = 0;      // counts streamed steps (each starts its text afresh)
+    std::string m_lastOutcome;     // the last response: "done", "stopped", "failed"
+    std::string m_lastError;
+
+    // Remote sessions, showing a conversation on another computer
+    bool m_remote = false;
+    RemoteTarget m_target;
+    bool m_remoteLoaded = false;   // the first answer has come
+    int64_t m_remoteCount = 0;     // messages up to the last we have, on the host (some left out)
+    int64_t m_remoteOmitted = 0;   // older messages not brought over
+    int64_t m_remoteTurn = -1;
+    std::string m_remoteRev;
+    std::string m_remoteModel, m_remoteProvider, m_remoteProviderKind;
+    std::vector<std::string> m_remoteStatusBar;
+    json m_remotePrompt;           // what the host is asking (null: nothing)
+    std::string m_promptShownId;   // the one whose dialog is open here
+    std::string m_promptDoneId;    // the last one answered (here or there)
+    bool m_remoteWatching = false;
+    int m_remoteFailures = 0;
+    bool m_remoteClosing = false;
 };

@@ -146,9 +146,9 @@ private:
 }  // namespace
 
 bool AskAgentQuestions(wxWindow* parent, const wxString& asker, const std::vector<AgentQuestion>& questions,
-                       std::vector<std::string>& answers) {
+                       std::vector<std::string>& answers, PromptHandle* handle) {
     QuestionsDialog dlg(parent, asker, questions);
-    if (dlg.ShowModal() != wxID_OK) return false;
+    if (ShowPromptDialog(dlg, handle) != wxID_OK) return false;
     answers = dlg.Answers();
     return answers.size() == questions.size();
 }

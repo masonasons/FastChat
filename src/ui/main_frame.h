@@ -29,6 +29,10 @@ public:
     // Reload the list from the database, keeping (or moving to) a selection.
     void RefreshList(int64_t selectId = 0);
     void OpenConversation(int64_t id);
+    // Remote sessions: a conversation's window if it is open, and opening one
+    // for another computer without taking the focus here.
+    ConversationFrame* FindOpen(int64_t id) const;
+    ConversationFrame* OpenConversationQuietly(int64_t id);
     // Called by conversation windows.
     void ConversationChanged(int64_t id);
     void ConversationClosed(int64_t id);
@@ -60,6 +64,7 @@ private:
     void OnImport(wxCommandEvent&);
     void OnSettings(wxCommandEvent&);
     void OnAccount(wxCommandEvent&);
+    void OnRemote(wxCommandEvent&);
     void OnAbout(wxCommandEvent&);
     void OnContextMenu(wxContextMenuEvent&);
     void OnClose(wxCloseEvent&);

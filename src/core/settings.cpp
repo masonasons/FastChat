@@ -92,6 +92,15 @@ bool Settings::Load() {
         Get(*it, "checkEveryHours", updates.checkEveryHours);
         Get(*it, "installWithoutAsking", updates.installWithoutAsking);
     }
+    if (auto it = root.find("remote"); it != root.end() && it->is_object()) {
+        Get(*it, "username", remote.username);
+        std::string token;
+        Get(*it, "token", token);
+        remote.token = UnprotectSecret(token);
+        Get(*it, "deviceId", remote.deviceId);
+        Get(*it, "deviceName", remote.deviceName);
+        Get(*it, "host", remote.host);
+    }
     if (auto it = root.find("events"); it != root.end() && it->is_object()) {
         for (auto& [key, value] : it->items()) {
             EventId id = EventFromKey(key);
@@ -173,6 +182,11 @@ bool Settings::Save() const {
     root["updates"] = {{"checkAutomatically", updates.checkAutomatically},
                        {"checkEveryHours", updates.checkEveryHours},
                        {"installWithoutAsking", updates.installWithoutAsking}};
+    root["remote"] = {{"username", remote.username},
+                      {"token", ProtectSecret(remote.token)},
+                      {"deviceId", remote.deviceId},
+                      {"deviceName", remote.deviceName},
+                      {"host", remote.host}};
     json ev = json::object();
     for (int i = 0; i < static_cast<int>(EventId::Count); i++) {
         const EventConfig& e = events[i];

@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -210,8 +211,19 @@ HttpResponse HttpSend(const HttpRequest& request) {
     bool streamBody = request.onData && response.status < 400;
     std::vector<char> buffer(16384);
     for (;;) {
+        // Ask what has arrived, then read that: asked for a whole buffer,
+        // WinHttpReadData waits until it is full (or the response ends), so a
+        // streamed response would come all at once at the end.
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(hRequest, &available)) {
+            DWORD err = GetLastError();
+            if (!(request.cancel && request.cancel->load())) response.error = ErrorText(err);
+            return finish();
+        }
+        if (available == 0) break;
         DWORD read = 0;
-        if (!WinHttpReadData(hRequest, buffer.data(), static_cast<DWORD>(buffer.size()), &read)) {
+        DWORD want = std::min<DWORD>(available, static_cast<DWORD>(buffer.size()));
+        if (!WinHttpReadData(hRequest, buffer.data(), want, &read)) {
             DWORD err = GetLastError();
             if (!(request.cancel && request.cancel->load())) response.error = ErrorText(err);
             return finish();

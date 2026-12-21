@@ -203,6 +203,8 @@ set(FASTCHAT_CORE_SOURCES
     src/core/conversation_import.cpp
     src/core/attachments.cpp
     src/core/updater.cpp
+    src/core/brynify.cpp
+    src/core/remote.cpp
     src/core/miniaudio_impl.c
     src/core/providers/provider.cpp
     src/core/providers/openai_compat.cpp
@@ -340,6 +342,8 @@ set(FASTCHAT_SOURCES
     src/ui/activity_window.cpp
     src/ui/question_dialog.cpp
     src/ui/approval_dialog.cpp
+    src/ui/remote_host.cpp
+    src/ui/remote_window.cpp
 )
 if(WIN32)
     list(APPEND FASTCHAT_SOURCES res/fastchat.rc)

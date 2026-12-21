@@ -25,9 +25,24 @@ wxTextCtrl* ReadOnlyBox(wxWindow* parent, const std::string& text, const wxSize&
     return box;
 }
 
+// Shows `dlg` modally, open to being answered elsewhere through `handle`.
+int ShowPrompt(wxDialog& dlg, PromptHandle* handle) {
+    if (handle) {
+        handle->closed = false;
+        handle->dialog = &dlg;
+    }
+    int result = dlg.ShowModal();
+    if (handle) handle->dialog = nullptr;
+    return result;
+}
+
 }  // namespace
 
-bool AskToAllow(wxWindow* parent, const ApprovalRequest& request, bool& allowAll) {
+int ShowPromptDialog(wxDialog& dlg, PromptHandle* handle) {
+    return ShowPrompt(dlg, handle);
+}
+
+bool AskToAllow(wxWindow* parent, const ApprovalRequest& request, bool& allowAll, PromptHandle* handle) {
     wxDialog dlg(parent, wxID_ANY, request.title, wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
     auto* question = new wxStaticText(&dlg, wxID_ANY, request.question);
@@ -64,12 +79,13 @@ bool AskToAllow(wxWindow* parent, const ApprovalRequest& request, bool& allowAll
     dlg.CentreOnParent();
     // Focus on what is asked about, so it is read first.
     box->SetFocus();
-    bool allowed = dlg.ShowModal() == wxID_YES;
+    bool allowed = ShowPrompt(dlg, handle) == wxID_YES;
     allowAll = allowed && all && all->GetValue();
     return allowed;
 }
 
-PlanDecision AskPlanApproval(wxWindow* parent, const wxString& asker, const std::string& plan, bool codex) {
+PlanDecision AskPlanApproval(wxWindow* parent, const wxString& asker, const std::string& plan, bool codex,
+                             PromptHandle* handle) {
     enum { ID_ACCEPT_EDITS = wxID_HIGHEST + 1, ID_ASK_EDITS, ID_KEEP };
     wxDialog dlg(parent, wxID_ANY, "Plan ready", wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
     auto* sizer = new wxBoxSizer(wxVERTICAL);
@@ -96,7 +112,7 @@ PlanDecision AskPlanApproval(wxWindow* parent, const wxString& asker, const std:
     }
     dlg.CentreOnParent();
     box->SetFocus();
-    int answer = dlg.ShowModal();
+    int answer = ShowPrompt(dlg, handle);
     PlanDecision decision;
     decision.start = answer == ID_ACCEPT_EDITS || answer == ID_ASK_EDITS;
     decision.mode = answer == ID_ACCEPT_EDITS ? "acceptEdits" : answer == ID_ASK_EDITS ? "default" : "";

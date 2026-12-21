@@ -3,6 +3,7 @@
 // (e.g. http://127.0.0.1:8765).
 
 #include "core/attachments.h"
+#include "core/brynify.h"
 #include "core/chat_engine.h"
 #include "core/code_tools.h"
 #include "core/computer_tools.h"
@@ -12,6 +13,7 @@
 #include "core/platform.h"
 #include "core/providers/provider.h"
 #include "core/providers/chatgpt_auth.h"
+#include "core/remote.h"
 #include "core/settings.h"
 #include "core/speech.h"
 #include "core/notify.h"
@@ -31,6 +33,7 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <thread>
 
 namespace fs = std::filesystem;
 
@@ -2434,6 +2437,289 @@ static void TestBasiliskImport(const std::string& dir) {
     }
 }
 
+
+// Remote sessions: what travels between two FastChats, within Brynify's limits.
+static void TestRemoteProtocol() {
+    using namespace remote;
+    // A message survives the trip; long text is cut, and marked so.
+    Message m;
+    m.id = 7;
+    m.role = Role::Assistant;
+    m.content = std::string(30000, 'a') + "\xC3\xA9";
+    m.reasoning = "thinking";
+    m.toolCalls.push_back({"c1", "run_command", "{\"command\":\"echo hi\"}"});
+    m.model = "gpt-x";
+    m.usage.inputTokens = 5;
+    m.usage.cost = 0.01;
+    m.createdAt = 1000;
+    m.images.push_back({"image/png", "AAAA", "shot.png"});
+    m.providerData["fastchat"] = {{"kind", "note"}, {"details", std::string(9000, 'd')}};
+    m.providerData["anthropic"] = {{"secret", "not sent"}};
+    json j = MessageToJson(m, "GPT X");
+    CHECK(JsonDump(j).size() < 20000);
+    Message back = MessageFromJson(j);
+    CHECK(IsCut(back));
+    CHECK_EQ(RemoteName(back), std::string("GPT X"));
+    CHECK_EQ(back.id, int64_t{7});
+    CHECK(back.role == Role::Assistant);
+    CHECK_EQ(back.content.size(), kContentCap);
+    CHECK_EQ(back.reasoning, std::string("thinking"));
+    CHECK_EQ(back.toolCalls.size(), size_t{1});
+    CHECK_EQ(back.usage.inputTokens, int64_t{5});
+    CHECK_EQ(back.images.size(), size_t{1});
+    CHECK(back.images.empty() || (back.images[0].name == "shot.png" && back.images[0].base64.empty()));
+    CHECK(!back.providerData.contains("anthropic"));
+    CHECK(GetNoteKind(back) == GetNoteKind(m));
+    Message whole = MessageFromJson(MessageToJson(m, "GPT X", true));
+    CHECK(!IsCut(whole));
+    CHECK_EQ(whole.content, m.content);
+    SetCut(back, false);
+    CHECK(!IsCut(back));
+
+    // Questions
+    AgentQuestion q;
+    q.header = "Colour";
+    q.question = "Which?";
+    q.options = {{"Red", "warm"}, {"Blue", ""}};
+    q.multiSelect = true;
+    auto qs = QuestionsFromJson(QuestionsToJson({q}));
+    CHECK_EQ(qs.size(), size_t{1});
+    CHECK(!qs.empty() && qs[0].options.size() == 2 && qs[0].multiSelect && qs[0].options[0].description == "warm");
+
+    // A host with many messages: the first watch gets the latest that fit.
+    std::vector<Message> msgs;
+    for (int i = 1; i <= 300; i++) {
+        Message x;
+        x.id = i * 10;
+        x.role = i % 2 ? Role::User : Role::Assistant;
+        x.content = "message " + std::to_string(i) + " " + std::string(800, 'x');
+        msgs.push_back(x);
+    }
+    HostView v;
+    v.title = "Busy";
+    v.messages = &msgs;
+    v.rev = ViewRev(v);
+    auto nameOf = [](const Message&) { return std::string("Model"); };
+    WatchFrom from;
+    json r = BuildWatchReply(v, from, nameOf);
+    CHECK(JsonDump(r).size() <= kReplyBudget + 1024);
+    CHECK(JsonBool(r, "reset"));
+    int64_t omitted = JsonInt(r, "omitted");
+    size_t got = r["messages"].size();
+    CHECK(omitted > 0 && got > 10);
+    CHECK_EQ(static_cast<int64_t>(omitted + got), int64_t{300});
+    CHECK_EQ(JsonInt(r["messages"].back(), "id"), int64_t{3000});
+
+    // Caught up: nothing to send, and the same rev.
+    from.initial = false;
+    from.count = 300;
+    from.after = 3000;
+    from.rev = JsonStr(r, "rev");
+    r = BuildWatchReply(v, from, nameOf);
+    CHECK(!JsonBool(r, "reset"));
+    CHECK(r["messages"].empty());
+    CHECK_EQ(JsonStr(r, "rev"), from.rev);
+
+    // Behind by many: they come in pieces, with "more".
+    from.count = 100;
+    from.after = 1000;
+    r = BuildWatchReply(v, from, nameOf);
+    CHECK(!JsonBool(r, "reset"));
+    CHECK(JsonBool(r, "more"));
+    CHECK(!r["messages"].empty() && JsonInt(r["messages"][0], "id") == 1010);
+
+    // What it has no longer matches (messages deleted there): start over.
+    from.count = 100;
+    from.after = 999;
+    r = BuildWatchReply(v, from, nameOf);
+    CHECK(JsonBool(r, "reset"));
+
+    // A response streaming in: from where the controller is, in pieces.
+    std::vector<Message> few(msgs.begin(), msgs.begin() + 2);
+    HostView s;
+    s.messages = &few;
+    s.running = true;
+    s.turn = 3;
+    s.text = std::string(40000, 't') + "\xE2\x82\xAC";  // ends in a 3-byte character
+    s.reasoning = "why";
+    s.prompt = {{"id", "p1"}, {"kind", "approve"}, {"what", "echo hi"}};
+    s.rev = ViewRev(s);
+    WatchFrom sf;
+    sf.initial = false;
+    sf.count = 2;
+    sf.after = 20;
+    sf.turn = 3;
+    std::string text, reasoning;
+    for (int i = 0; i < 10; i++) {
+        json sr = BuildWatchReply(s, sf, nameOf);
+        CHECK(JsonDump(sr).size() <= kReplyBudget + 1024);
+        CHECK_EQ(JsonStr(sr["prompt"], "id"), std::string("p1"));
+        const json& st = sr["stream"];
+        CHECK_EQ(static_cast<size_t>(JsonInt(st, "text_from")), text.size());
+        text += JsonStr(st, "text");
+        reasoning = reasoning.substr(0, static_cast<size_t>(JsonInt(st, "reasoning_from"))) + JsonStr(st, "reasoning");
+        sf.textLen = text.size();
+        sf.reasoningLen = reasoning.size();
+        if (!JsonBool(sr, "more")) break;
+    }
+    CHECK_EQ(text, s.text);
+    CHECK(IsValidUtf8(text));
+    CHECK_EQ(reasoning, std::string("why"));
+    // A new step: its text starts again from the beginning.
+    sf.turn = 2;
+    json fresh = BuildWatchReply(s, sf, nameOf);
+    CHECK_EQ(JsonInt(fresh["stream"], "text_from"), int64_t{0});
+
+    // ViewRev moves with what matters.
+    std::string rev1 = ViewRev(s);
+    s.text += "x";
+    CHECK(ViewRev(s) != rev1);
+    s.prompt = nullptr;
+    std::string rev2 = ViewRev(s);
+    CHECK(rev2 != rev1);
+
+    // A long text, a piece at a time, ending on character boundaries.
+    std::string longText;
+    for (int i = 0; i < 30000; i++) longText += "\xC3\xA9";  // 60000 bytes
+    std::string joined;
+    for (int i = 0; i < 10; i++) {
+        json c = TextChunk(longText, joined.size());
+        CHECK(IsValidUtf8(JsonStr(c, "text")));
+        joined += JsonStr(c, "text");
+        if (JsonBool(c, "done")) break;
+    }
+    CHECK_EQ(joined, longText);
+
+    // WatchFrom round trip, and what a peer may not ask for.
+    WatchFrom w;
+    w.initial = false;
+    w.count = 4;
+    w.after = 40;
+    w.turn = 2;
+    w.textLen = 12;
+    w.rev = "abc";
+    WatchFrom w2 = WatchFromJson(WatchFromToJson(w));
+    CHECK(!w2.initial && w2.count == 4 && w2.after == 40 && w2.turn == 2 && w2.textLen == 12 && w2.rev == "abc");
+    CHECK_EQ(WatchFromJson({{"wait", 9999}}).wait, kWatchHoldSec);
+    CHECK_EQ(WatchFromJson({{"count", -5}}).count, int64_t{0});
+    CHECK_EQ(JsonStr(json{{"a", nullptr}}, "a", "x"), std::string("x"));
+    CHECK_EQ(JsonInt(json{{"a", "7"}}, "a", 3), int64_t{3});
+}
+
+// Against a Brynify server (tests/brynify_local.py), when FASTCHAT_BRYNIFY_URL
+// and FASTCHAT_BRYNIFY_KEY name one: two devices of one account, one asking and
+// the other answering.
+static void TestBrynify() {
+    const char* url = std::getenv("FASTCHAT_BRYNIFY_URL");
+    if (!url || !*url) {
+        std::cout << "FASTCHAT_BRYNIFY_URL not set: the Brynify tests are skipped.\n";
+        return;
+    }
+    std::cout << "Brynify at " << url << ":\n";
+    BrynifyClient bad;
+    BrynifyResult wrong = bad.Login("tess", "not her password");
+    CHECK(!wrong.ok);
+    CHECK(!wrong.error.empty());
+
+    BrynifyClient signIn;
+    BrynifyResult login = signIn.Login("tess", "password-tess");
+    CHECK(login.ok);
+    if (!login.ok) {
+        std::cerr << "    " << login.error << "\n";
+        return;
+    }
+    BrynifyClient host(signIn.Token(), "test-host-" + NewId().substr(0, 6));
+    BrynifyClient controller(signIn.Token());
+    CHECK(host.RegisterDevice("Test host", "0.1.0").ok);
+    BrynifyResult devices = controller.Devices();
+    CHECK(devices.ok);
+    bool listed = false;
+    for (const auto& d : devices.data["devices"]) listed = listed || (JsonStr(d, "device_id") == host.DeviceId() && JsonBool(d, "online"));
+    CHECK(listed);
+
+    // The host answers what comes in, as FastChat's does.
+    std::atomic<bool> stop{false};
+    std::thread listener([&]() {
+        while (!stop) {
+            BrynifyResult in = host.Inbox(5, &stop);
+            if (!in.ok) continue;
+            for (const auto& req : in.data["requests"]) {
+                std::string action = JsonStr(req, "action");
+                if (action == "echo") host.Reply(JsonStr(req, "id"), req["data"]);
+                else host.Reply(JsonStr(req, "id"), json::object(), false, "No such thing here.");
+            }
+        }
+    });
+    json payload = {{"text", "h\xC3\xA9llo"}, {"n", 3}};
+    BrynifyResult echo = controller.Ask(host.DeviceId(), "echo", payload, 20);
+    CHECK(echo.ok);
+    CHECK(echo.data == payload);
+    BrynifyResult refused = controller.Ask(host.DeviceId(), "nope", json::object(), 20);
+    CHECK(!refused.ok);
+    CHECK_EQ(refused.code, std::string("refused"));
+    CHECK_EQ(refused.error, std::string("No such thing here."));
+    // Cancelling a wait ends it at once.
+    std::atomic<bool> cancel{true};
+    BrynifyClient idle(signIn.Token(), "test-idle");
+    auto t0 = std::chrono::steady_clock::now();
+    BrynifyResult cancelled = idle.Inbox(25, &cancel);
+    CHECK(!cancelled.ok);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    stop = true;
+    listener.join();
+
+    // Nobody listening: no answer, said so.
+    BrynifyClient silent(signIn.Token(), "test-silent-" + NewId().substr(0, 6));
+    CHECK(silent.RegisterDevice("Silent", "0.1.0").ok);
+    BrynifyResult none = controller.Ask(silent.DeviceId(), "echo", json::object(), 2);
+    CHECK(!none.ok);
+    CHECK_EQ(none.code, std::string("no_answer"));
+    CHECK(silent.ForgetDevice(silent.DeviceId()).ok);
+    CHECK(host.ForgetDevice(host.DeviceId()).ok);
+    // Asking a device the account does not have.
+    BrynifyResult unknown = controller.Ask("no-such-device", "echo", json::object(), 2);
+    CHECK(!unknown.ok);
+    // A sign-in that has ended.
+    BrynifyClient expired("bfy_p_not_a_real_token");
+    BrynifyResult me = expired.Me();
+    CHECK(!me.ok && me.SignedOut());
+    std::cout << "  ok\n";
+}
+
+// For tests/remote_e2e.py: a database with conversations for FastChat to share.
+static int MakeRemoteTestDatabase(const std::string& dir, const std::string& providerId) {
+    Database db;
+    if (!db.Open(JoinPath(dir, "fastchat.db"))) return 1;
+    Conversation chat;
+    chat.title = "Remote chat test";
+    chat.settings.providerId = providerId;
+    chat.settings.model = "mock-model";
+    db.CreateConversation(chat);
+    Message hello;
+    hello.conversationId = chat.id;
+    hello.role = Role::User;
+    hello.content = "An earlier question";
+    db.AddMessage(hello);
+    Message answer;
+    answer.conversationId = chat.id;
+    answer.role = Role::Assistant;
+    answer.content = "An earlier answer";
+    answer.providerId = providerId;
+    answer.model = "mock-model";
+    db.AddMessage(answer);
+    Conversation code;
+    code.title = "Remote code test";
+    code.type = ConversationType::Code;
+    code.folder = JoinPath(dir, "project");
+    fs::create_directories(PathFromUtf8(code.folder));
+    code.settings.providerId = providerId;
+    code.settings.model = "mock-model";
+    db.CreateConversation(code);
+    std::cout << "chat " << chat.id << " code " << code.id << "\n";
+    db.Close();
+    return 0;
+}
+
 #ifdef _WIN32
 static void TestChatGPTPlan() {
     ProviderConfig config;
@@ -2473,6 +2759,13 @@ static void TestChatGPTPlan() {
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--make-remote-db") return MakeRemoteTestDatabase(argv[2], argv[3]);
+    if (argc == 2 && std::string_view(argv[1]) == "--remote") {
+        TestRemoteProtocol();
+        TestBrynify();
+        std::cout << g_checks << " checks, " << g_failures << " failed\n";
+        return g_failures ? 1 : 0;
+    }
     std::string dir = PathToUtf8(fs::temp_directory_path() / ("fastchat-test-" + NewId().substr(0, 8)));
     fs::create_directories(PathFromUtf8(dir));
     std::cout << "Test folder: " << dir << "\n";
@@ -2608,6 +2901,8 @@ int main(int argc, char** argv) {
     TestVoLlamaImport(dir);
     TestAttachments(dir);
     TestUpdater(dir);
+    TestRemoteProtocol();
+    TestBrynify();
 
     // Spoken templates: an emptied placeholder leaves no dangling colon.
     EventContext ctx;

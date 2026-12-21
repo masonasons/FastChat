@@ -115,6 +115,36 @@ apps through the accessibility tree, screenshots, and keyboard or mouse input.
 FastChat asks before acting by default. Press **Ctrl+Alt+Escape** from any window
 to stop computer use. On macOS, use **Control+Option+Escape**.
 
+## Remote sessions
+
+Reach FastChat on your other computers: see their conversations, read them as
+they stream in, write in them, stop a response, and answer approvals, plans and
+questions from wherever you are. Both computers sign in to the same
+[Brynify account](https://account.brynify.me) (Create an account there if you
+have none).
+
+1. On each computer, open **File > Remote sessions** (**Ctrl+Shift+D**) and sign
+   in. Give the computer a name if you like ("Office PC").
+2. **Let my other computers see and control this computer's conversations** is on
+   after signing in. Turn it off on a computer that should only reach the others.
+3. In **Your other computers**, choose one that is online; its conversations are
+   listed below (Enter moves there). Enter, or **Open**, opens one.
+
+A conversation from another computer opens in an ordinary conversation window,
+with the computer's name in its title, the same keys, buffers, speech and
+sounds, and the other computer's status bar. Long messages are brought over
+whole when you open them. Your message is sent there as if typed there; if the
+conversation is not open there, it opens without taking the focus.
+
+When a command, file change, plan or question waits for an answer, it is asked
+on both computers. The first answer counts, and the question closes on the other
+one. Model choice, settings, attachments, editing and deleting stay with the
+computer the conversation is on.
+
+Conversations travel through account.brynify.me, signed in as you; only your
+own account's computers can see or control them. FastChat on a computer must be
+running, signed in, and letting the others in to be reached.
+
 ## Updates
 
 Use **Help > Check for updates** or enable automatic updates in **Settings >
@@ -137,6 +167,7 @@ Main window:
 | Ctrl+F | Search |
 | Ctrl+Comma | Settings |
 | Ctrl+Shift+A | Account and credits |
+| Ctrl+Shift+D | Remote sessions: your other computers' conversations |
 | Shift+F10 / Applications | Context menu |
 
 Conversation window:
@@ -359,6 +390,13 @@ python tests\mock_server.py 8765
 set FASTCHAT_MOCK=http://127.0.0.1:8765
 build\Release\fastchat_tests.exe
 ```
+
+Remote sessions are tested against a local Brynify server
+(`tests/brynify_local.py`, run from a checkout of the Brynify server with its
+dependencies installed). Set `FASTCHAT_BRYNIFY_URL` and `FASTCHAT_BRYNIFY_KEY` to
+its address and app key for the core tests (`fastchat_tests --remote` runs only
+those); `tests/remote_e2e.py` runs FastChat itself as both sides of a remote
+session, driving its windows with Win32 messages only.
 
 `powershell -ExecutionPolicy Bypass -File tests\check_win7.ps1` checks every
 function FastChat.exe imports against Windows 7's own export lists.

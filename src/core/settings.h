@@ -80,12 +80,24 @@ struct UpdateSettings {
     bool installWithoutAsking = false;  // an automatic check installs what it finds
 };
 
+// Remote sessions: this FastChat signed in to a Brynify account, to reach the
+// conversations of FastChat on the account's other computers (and let them reach these).
+struct RemoteSettings {
+    std::string username;             // signed in as (empty: not signed in)
+    std::string token;                // the sign-in token (kept protected, like API keys)
+    std::string deviceId;             // this computer among the account's devices (made once)
+    std::string deviceName;           // what the others call it; empty: the computer's name
+    bool host = true;                 // the account's other computers may see and control these conversations
+    bool SignedIn() const { return !token.empty(); }
+};
+
 class Settings {
 public:
     GeneralSettings general;
     SpeechSettings speech;
     SoundSettings sounds;
     UpdateSettings updates;
+    RemoteSettings remote;
     std::vector<ProviderConfig> providers;
     EventConfig events[static_cast<int>(EventId::Count)];
     json windowState = json::object();
