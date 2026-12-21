@@ -39,3 +39,7 @@ Thumbs.db
 FastChat.app/
 /FastChat
 build-*/
+
+# iOS (ios/build-core.sh, xcodegen)
+ios/build/
+ios/FastChat.xcodeproj/

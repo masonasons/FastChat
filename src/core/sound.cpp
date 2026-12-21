@@ -2,6 +2,9 @@
 #include "core/util.h"
 
 #include <miniaudio.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 #include <cmath>
 #include <list>
@@ -27,6 +30,8 @@ struct Playing {
 
 struct SoundPlayer::Impl {
     ma_engine engine{};
+    ma_context context{};
+    bool hasContext = false;
     bool ready = false;
     std::list<std::unique_ptr<Playing>> playing;
 };
@@ -38,7 +43,19 @@ SoundPlayer::~SoundPlayer() {
 bool SoundPlayer::Init() {
     if (m_impl) return m_impl->ready;
     m_impl = new Impl();
-    m_impl->ready = ma_engine_init(nullptr, &m_impl->engine) == MA_SUCCESS;
+    ma_engine_config config = ma_engine_config_init();
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    // On a phone: played beside VoiceOver and other apps' audio, and heard with
+    // the ring switch on silent, as VoiceOver's own sounds are.
+    ma_context_config cc = ma_context_config_init();
+    cc.coreaudio.sessionCategory = ma_ios_session_category_playback;
+    cc.coreaudio.sessionCategoryOptions = ma_ios_session_category_option_mix_with_others;
+    if (ma_context_init(nullptr, 0, &cc, &m_impl->context) == MA_SUCCESS) {
+        m_impl->hasContext = true;
+        config.pContext = &m_impl->context;
+    }
+#endif
+    m_impl->ready = ma_engine_init(&config, &m_impl->engine) == MA_SUCCESS;
     return m_impl->ready;
 }
 
@@ -46,6 +63,7 @@ void SoundPlayer::Shutdown() {
     if (!m_impl) return;
     Cleanup(true);
     if (m_impl->ready) ma_engine_uninit(&m_impl->engine);
+    if (m_impl->hasContext) ma_context_uninit(&m_impl->context);
     delete m_impl;
     m_impl = nullptr;
 }

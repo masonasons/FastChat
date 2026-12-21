@@ -1,4 +1,7 @@
 #include "core/brynify.h"
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 #include "core/conversation.h"
 #include "core/platform.h"
 #include "core/util.h"
@@ -63,6 +66,8 @@ std::string BrynifyRegisterUrl() {
 const char* BrynifyPlatform() {
 #ifdef _WIN32
     return "windows";
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    return "ios";
 #elif defined(__APPLE__)
     return "mac";
 #else

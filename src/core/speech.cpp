@@ -1,3 +1,12 @@
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+// iOS speaks through VoiceOver in place of Prism (platform/speech_voiceover_ios.mm).
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#define FASTCHAT_IOS_SPEECH 1
+#else
+#define FASTCHAT_IOS_SPEECH 0
+#endif
 #include "core/speech.h"
 #include "core/util.h"
 
@@ -145,7 +154,7 @@ std::vector<std::string> ListPrismBackends() {
     return names;
 }
 
-#else
+#elif !FASTCHAT_IOS_SPEECH
 
 std::unique_ptr<SpeechBackend> CreatePrismBackend(const std::string&) {
     return nullptr;

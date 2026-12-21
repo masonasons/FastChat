@@ -9,6 +9,16 @@ if(APPLE)
     enable_language(OBJCXX)
 endif()
 
+# iOS: only the core (no windows, no tests), as one static library for the app in
+# ios/, which has screens of its own. ios/build-core.sh configures this for the
+# device and the simulator.
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(FASTCHAT_IOS ON)
+    enable_language(OBJC)  # miniaudio talks to the audio session there
+else()
+    set(FASTCHAT_IOS OFF)
+endif()
+
 # ---------------------------------------------------------------------------
 # Toolchain
 # ---------------------------------------------------------------------------
@@ -36,13 +46,18 @@ set(CMAKE_SKIP_INSTALL_RULES ON)
 # Every fetched library is linked into FastChat itself.
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 
+if(FASTCHAT_IOS)
+    # The iPhone app speaks through VoiceOver itself.
+    set(FASTCHAT_PRISM OFF CACHE BOOL "" FORCE)
+endif()
 option(FASTCHAT_PRISM "Speech through the Prism library (screen readers, SAPI, OneCore, VoiceOver...)" ON)
 
 # ---------------------------------------------------------------------------
 # Dependencies fetched by CMake
 # ---------------------------------------------------------------------------
 
-# --- wxWidgets ---
+# --- wxWidgets (the desktop's windows) ---
+if(NOT FASTCHAT_IOS)
 # The same 3.3-line master commit FastPlay uses, for its screen reader fixes.
 # To reuse a checkout already on disk, configure with
 # -DFETCHCONTENT_SOURCE_DIR_WXWIDGETS=<path to wxWidgets source>.
@@ -81,6 +96,7 @@ set(wxUSE_LIBJPEG OFF CACHE INTERNAL "")
 set(wxUSE_LIBTIFF OFF CACHE INTERNAL "")
 set(wxUSE_LIBWEBP OFF CACHE INTERNAL "")
 FetchContent_MakeAvailable(wxWidgets)
+endif()
 
 # --- nlohmann/json ---
 FetchContent_Declare(json
@@ -215,7 +231,21 @@ set(FASTCHAT_CORE_SOURCES
     src/core/providers/codex.cpp
     src/core/providers/freebuff.cpp
 )
-if(WIN32)
+if(FASTCHAT_IOS)
+    # No programs to run on an iPhone: code conversations, computer use and the
+    # coding agents (Claude Code, Codex, Freebuff) are not there.
+    list(APPEND FASTCHAT_CORE_SOURCES
+        src/core/platform/http_apple.mm
+        src/core/platform/paths_ios.mm
+        src/core/platform/speech_avspeech.mm
+        src/core/platform/speech_voiceover_ios.mm
+        src/core/platform/secrets_posix.cpp
+        src/core/platform/process_none.cpp
+        src/core/platform/desktop_none.cpp
+    )
+    set_source_files_properties(src/core/platform/http_apple.mm src/core/platform/paths_ios.mm
+        src/core/platform/speech_avspeech.mm src/core/platform/speech_voiceover_ios.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+elseif(WIN32)
     list(APPEND FASTCHAT_CORE_SOURCES
         src/core/platform/http_windows.cpp
         src/core/platform/paths_windows.cpp
@@ -236,7 +266,8 @@ else()
         src/core/platform/pty_posix.cpp
     )
 endif()
-if(APPLE)
+if(FASTCHAT_IOS)
+elseif(APPLE)
     list(APPEND FASTCHAT_CORE_SOURCES src/core/platform/speech_avspeech.mm src/core/platform/desktop_mac.mm)
     set_source_files_properties(src/core/platform/speech_avspeech.mm src/core/platform/desktop_mac.mm
         PROPERTIES COMPILE_OPTIONS -fobjc-arc)
@@ -284,13 +315,19 @@ target_compile_definitions(fastchat_core PRIVATE
     MA_NO_ENCODING
     $<$<BOOL:${FASTCHAT_PRISM}>:FASTCHAT_HAVE_PRISM>)
 set_source_files_properties(src/core/miniaudio_impl.c PROPERTIES COMPILE_OPTIONS "${FASTCHAT_NO_WARNINGS}")
+if(FASTCHAT_IOS)
+    set_source_files_properties(src/core/miniaudio_impl.c PROPERTIES LANGUAGE OBJC)
+endif()
 if(FASTCHAT_PRISM)
     target_link_libraries(fastchat_core PUBLIC prism::prism)
 endif()
 if(MSVC)
     target_compile_options(fastchat_core PRIVATE /W3)
 endif()
-if(WIN32)
+if(FASTCHAT_IOS)
+    find_package(Threads REQUIRED)
+    target_link_libraries(fastchat_core PUBLIC Threads::Threads)
+elseif(WIN32)
     target_link_libraries(fastchat_core PUBLIC winhttp crypt32 ole32 oleaut32 uuid sapi shlwapi shell32 user32 advapi32
         gdi32 dwmapi windowscodecs uiautomationcore bcrypt ws2_32)
 else()
@@ -318,7 +355,10 @@ else()
         endif()
     endif()
 endif()
-if(APPLE)
+if(FASTCHAT_IOS)
+    # The app links these frameworks; what is here is for its library.
+    return()
+elseif(APPLE)
     target_link_libraries(fastchat_core PUBLIC "-framework Security" "-framework CoreFoundation"
         "-framework CoreAudio" "-framework AudioToolbox" "-framework AVFoundation" "-framework Foundation"
         "-framework AppKit" "-framework ApplicationServices" "-framework ImageIO" "-framework CoreGraphics")
