@@ -1,0 +1,114 @@
+# FastChat for the iPhone and iPad. The Xcode project is generated from this:
+#
+#   cd ios && xcodegen       (writes FastChat.xcodeproj)
+#
+# The screens are UIKit, in FastChat/; FastChat's core is the same C++ as on the
+# desktop (src/core), built for iOS by build-core.sh before each build and
+# reached through FastChat/Bridge.
+name: FastChat
+options:
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: 9QBYDAX396
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  FastChat:
+    type: application
+    platform: iOS
+    sources:
+      - path: FastChat
+    info:
+      path: FastChat/Info.plist
+      properties:
+        CFBundleDisplayName: FastChat
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        # Ollama and other services on this network are often plain http
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: FastChat talks to AI services on your network, such as Ollama.
+        ITSAppUsesNonExemptEncryption: false
+        NSCameraUsageDescription: FastChat takes photos to attach to your messages.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default
+                UISceneDelegateClassName: $(PRODUCT_MODULE_NAME).SceneDelegate
+    settings:
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Manual
+          # The distribution certificate on this Mac; CI sets CODE_SIGN_IDENTITY="Apple Distribution" (testflight.sh)
+          CODE_SIGN_IDENTITY: "iPhone Distribution"
+          PROVISIONING_PROFILE_SPECIFIER: "FastChat App Store CI"
+      base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        PRODUCT_BUNDLE_IDENTIFIER: me.masonasons.fastchat
+        PRODUCT_NAME: FastChat
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_OBJC_BRIDGING_HEADER: FastChat/Bridge/FastChat-Bridging-Header.h
+        CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/../src
+          - $(SRCROOT)/build/core-$(PLATFORM_NAME)/_deps/json-src/include
+        LIBRARY_SEARCH_PATHS:
+          - $(SRCROOT)/build/lib/$(PLATFORM_NAME)
+        OTHER_LDFLAGS:
+          - -lFastChatCore
+          - -lc++
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    preBuildScripts:
+      - name: Build FastChat's core
+        basedOnDependencyAnalysis: false
+        script: |
+          env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+              IPHONEOS_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
+              "$SRCROOT/build-core.sh" "$PLATFORM_NAME"
+    dependencies:
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: Security.framework
+      - sdk: CoreFoundation.framework
+      - sdk: UIKit.framework
+
+  FastChatUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: FastChatUITests
+    dependencies:
+      - target: FastChat
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: me.masonasons.fastchat.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: FastChat
+schemes:
+  FastChat:
+    build:
+      targets:
+        FastChat: all
+        FastChatUITests: [test]
+    test:
+      targets:
+        - FastChatUITests

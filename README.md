@@ -310,6 +310,12 @@ On the Mac:
   rebuilding, remove FastChat from those lists and add it again. The look tool
   lists the window's controls, then the app's open menu and its menu bar.
 
+### iPhone and iPad
+
+The FastChat app for iPhone and iPad (`ios/`) is built from the same core, with
+UIKit screens of its own: see [ios/README.md](ios/README.md) for building it,
+its tests, and TestFlight.
+
 ### Linux
 
 With a compiler for C++23 and C23 (GCC 14 or later, or Clang 18; Prism needs
