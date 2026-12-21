@@ -2,6 +2,7 @@
 #include "ui/dialogs.h"
 #include "ui/main_frame.h"
 #include "ui/remote_host.h"
+#include "ui/remote_window.h"
 #include "ui/ui_util.h"
 #include "core/database.h"
 #include "core/desktop.h"
@@ -65,6 +66,7 @@ enum {
     ID_MSG_REGENERATE,
     ID_MSG_DELETE,
     ID_MSG_DELETE_AFTER,
+    ID_REMOTE_SESSIONS,  // last: the tests post the ids above by number
 };
 
 const size_t kMaxRowChars = 8000;
@@ -126,6 +128,8 @@ wxMenuBar* MakeMacMenuBar() {
     auto* file = new wxMenu();
     file->Append(ID_ATTACH, "Attach &files...\tCtrl+Shift+F");
     file->Append(ID_EXPORT, "&Export...\tCtrl+E");
+    file->AppendSeparator();
+    file->Append(ID_REMOTE_SESSIONS, "&Remote sessions...\tCtrl+Shift+D");
     file->AppendSeparator();
     file->Append(ID_CLOSE, "&Close\tCtrl+W");
     // Moved to the application menu by wxWidgets.
@@ -260,6 +264,7 @@ void ConversationFrame::BuildWindow() {
         {wxACCEL_CTRL | wxACCEL_SHIFT, 'F', ID_ATTACH},
         {wxACCEL_CTRL | wxACCEL_SHIFT, 'E', ID_NEXT_EFFORT},
         {wxACCEL_CTRL | wxACCEL_SHIFT, 'M', ID_NEXT_MODE},
+        {wxACCEL_CTRL | wxACCEL_SHIFT, 'D', ID_REMOTE_SESSIONS},
     };
     SetAcceleratorTable(wxAcceleratorTable(static_cast<int>(sizeof(accel) / sizeof(accel[0])), accel));
 #ifdef __WXOSX__
@@ -1711,6 +1716,7 @@ void ConversationFrame::OnCommand(wxCommandEvent& e) {
             break;
         }
         case ID_CLOSE: Close(); break;
+        case ID_REMOTE_SESSIONS: ShowRemoteWindow(m_main); break;
         case ID_ATTACH: ChooseAttachments(); break;
         case ID_ACTIONS: ShowActions(); break;
         // The Mac menu bar's (MakeMacMenuBar). Copy reaches here only when the

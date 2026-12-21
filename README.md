@@ -123,8 +123,9 @@ questions from wherever you are. Both computers sign in to the same
 [Brynify account](https://account.brynify.me) (Create an account there if you
 have none).
 
-1. On each computer, open **File > Remote sessions** (**Ctrl+Shift+D**) and sign
-   in. Give the computer a name if you like ("Office PC").
+1. On each computer, press **Remote sessions** in the main window (also in the
+   File menu, and **Ctrl+Shift+D** from any FastChat window; Command+Shift+D on
+   the Mac) and sign in. Give the computer a name if you like ("Office PC").
 2. **Let my other computers see and control this computer's conversations** is on
    after signing in. Turn it off on a computer that should only reach the others.
 3. In **Your other computers**, choose one that is online; its conversations are
@@ -199,6 +200,7 @@ Conversation window:
 | Ctrl+Shift+A | Account and credits |
 | F2 | Rename |
 | Ctrl+E | Export |
+| Ctrl+Shift+D | Remote sessions |
 | Ctrl+W | Close |
 
 In the messages list, the model's text and each command it runs are separate
