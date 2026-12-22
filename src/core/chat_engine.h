@@ -80,7 +80,8 @@ struct ChatTurn {
     ToolContext toolContext;      // also the approval setting for computer use
     std::vector<std::string> codexWritableFolders;
     std::string codexSourceThread;
-    std::string agentMode;        // Claude Code's permission mode; empty: from the approval setting
+    std::string antigravitySourceSession;
+    std::string agentMode;        // Claude Code / Antigravity permission mode; empty: from the approval setting
     int maxSteps = 50;
     // Compaction: summarize the history first (compactFirst), or only that
     // (compactOnly). The summary covers messages up to compactThrough (an id).
@@ -123,7 +124,7 @@ private:
     std::function<void(std::function<void()>)> m_post;
     ChatListener* m_listener = nullptr;
     std::thread m_thread;
-    std::unique_ptr<Provider> m_codex;
+    std::unique_ptr<Provider> m_persistentAgent;
     std::atomic<bool> m_cancel{false};
     std::atomic<bool> m_running{false};
     std::mutex m_queueMutex;

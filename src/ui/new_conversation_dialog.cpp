@@ -28,14 +28,15 @@ bool ConfirmWorkspace(wxWindow* parent, const std::string& path, bool create) {
     return false;
 }
 
-int PickCodexSession(wxWindow* parent, const std::vector<std::pair<std::string, std::string>>& sessions) {
-    wxDialog dialog(parent, wxID_ANY, "Codex sessions", wxDefaultPosition, wxSize(680, 430),
+int PickAgentSession(wxWindow* parent, const wxString& agentName,
+                     const std::vector<std::pair<std::string, std::string>>& sessions) {
+    wxDialog dialog(parent, wxID_ANY, agentName + " sessions", wxDefaultPosition, wxSize(680, 430),
                     wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
     auto* layout = new wxBoxSizer(wxVERTICAL);
     auto* search = new wxTextCtrl(&dialog, wxID_ANY);
     layout->Add(LabeledRow(&dialog, "&Search sessions:", search), 0, wxEXPAND | wxALL, 8);
     auto* list = new wxListBox(&dialog, wxID_ANY);
-    list->SetName("Matching Codex sessions");
+    list->SetName("Matching " + agentName + " sessions");
     layout->Add(list, 1, wxEXPAND | wxLEFT | wxRIGHT, 8);
     layout->Add(dialog.CreateStdDialogButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, 8);
     dialog.SetSizer(layout);
@@ -63,10 +64,13 @@ int PickCodexSession(wxWindow* parent, const std::vector<std::pair<std::string, 
     return matches[list->GetSelection()];
 }
 
-class CodexWorkspaceDialog : public wxDialog {
+class AgentWorkspaceDialog : public wxDialog {
 public:
-    CodexWorkspaceDialog(wxWindow* parent, ProviderConfig provider, const std::string& folder, bool allowReadOnly)
-        : wxDialog(parent, wxID_ANY, "Codex workspace"), m_provider(std::move(provider)) {
+    AgentWorkspaceDialog(wxWindow* parent, ProviderConfig provider, const std::string& folder, bool allowReadOnly)
+        : wxDialog(parent, wxID_ANY, provider.kind == "antigravity" ? "Antigravity workspace" : "Codex workspace"),
+          m_provider(std::move(provider)),
+          m_isAntigravity(m_provider.kind == "antigravity"),
+          m_agentName(m_isAntigravity ? "Antigravity" : "Codex") {
         auto* layout = new wxBoxSizer(wxVERTICAL);
         m_workspaces = new wxChoice(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(400, -1)));
         m_workspaces->Append("Loading workspaces...");
@@ -95,9 +99,11 @@ public:
         m_all = new wxCheckBox(this, wxID_ANY, "Include sessions from &other workspaces");
         layout->Add(m_all, 0, wxLEFT | wxBOTTOM, 8);
 #ifdef _WIN32
-        m_sandbox = new wxButton(this, wxID_ANY, "Check Windows &sandbox...");
-        layout->Add(m_sandbox, 0, wxLEFT | wxBOTTOM, 8);
-        m_sandbox->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CheckSandbox(false); });
+        if (!m_isAntigravity) {
+            m_sandbox = new wxButton(this, wxID_ANY, "Check Windows &sandbox...");
+            layout->Add(m_sandbox, 0, wxLEFT | wxBOTTOM, 8);
+            m_sandbox->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CheckSandbox(false); });
+        }
 #endif
         auto* buttons = new wxBoxSizer(wxHORIZONTAL);
         auto* fresh = new wxButton(this, wxID_ANY, "Start a &new session");
@@ -140,9 +146,10 @@ private:
 
     void LoadWorkspaces() {
         using Result = std::pair<std::vector<std::string>, std::string>;
-        RunInBackground<Result>(this, [provider = m_provider]() {
+        RunInBackground<Result>(this, [provider = m_provider, isAgy = m_isAntigravity]() {
             Result result;
-            result.first = ListCodexWorkspaces(provider, result.second);
+            result.first = isAgy ? ListAntigravityWorkspaces(provider, result.second)
+                                 : ListCodexWorkspaces(provider, result.second);
             return result;
         }, [this](Result result) {
             m_workspacePaths = std::move(result.first);
@@ -189,19 +196,20 @@ private:
         m_continue->Disable();
         using Sessions = std::vector<std::pair<std::string, std::string>>;
         using Result = std::pair<Sessions, std::string>;
-        RunInBackground<Result>(this, [provider = m_provider, folder, workspaceOnly]() {
+        RunInBackground<Result>(this, [provider = m_provider, folder, workspaceOnly, isAgy = m_isAntigravity]() {
             Result result;
-            result.first = ListCodexSessions(provider, folder, workspaceOnly, result.second);
+            result.first = isAgy ? ListAntigravitySessions(provider, folder, workspaceOnly, result.second)
+                                 : ListCodexSessions(provider, folder, workspaceOnly, result.second);
             return result;
         }, [this, folder](Result result) {
             m_continue->Enable();
             if (Folder() != folder) return;
             if (!result.second.empty() || result.first.empty()) {
-                ShowError(this, result.second.empty() ? wxString("No matching Codex sessions.") : U(result.second));
+                ShowError(this, result.second.empty() ? ("No matching " + m_agentName + " sessions.") : U(result.second));
                 m_continue->SetFocus();
                 return;
             }
-            const int selected = PickCodexSession(this, result.first);
+            const int selected = PickAgentSession(this, m_agentName, result.first);
             if (selected >= 0) {
                 const auto& [id, title] = result.first[selected];
                 PreviewSession(folder, id, title);
@@ -212,9 +220,10 @@ private:
     void PreviewSession(const std::string& folder, const std::string& id, const std::string& title) {
         m_continue->Disable();
         using Preview = std::pair<std::string, std::string>;
-        RunInBackground<Preview>(this, [provider = m_provider, folder, id]() {
+        RunInBackground<Preview>(this, [provider = m_provider, folder, id, isAgy = m_isAntigravity]() {
             Preview result;
-            result.first = PreviewCodexSession(provider, folder, id, result.second);
+            result.first = isAgy ? PreviewAntigravitySession(provider, folder, id, result.second)
+                                 : PreviewCodexSession(provider, folder, id, result.second);
             return result;
         }, [this, folder, id, title](Preview result) {
             m_continue->Enable();
@@ -222,10 +231,10 @@ private:
             if (!result.second.empty()) {
                 ShowError(this, "Could not load the session preview. " + U(result.second));
             } else {
-                ShowTextDialog(this, "Codex session preview", U(title + "\n\n" +
+                ShowTextDialog(this, m_agentName + " session preview", U(title + "\n\n" +
                     (result.first.empty() ? "No recent messages to preview." : result.first)));
             }
-            if (AskYesNo(this, "Continue from " + U(title) + "?", "Continue Codex session")) {
+            if (AskYesNo(this, "Continue from " + U(title) + "?", "Continue " + m_agentName + " session")) {
                 m_session = id;
                 EndModal(wxID_OK);
             }
@@ -233,13 +242,15 @@ private:
     }
 
     ProviderConfig m_provider;
+    bool m_isAntigravity = false;
+    wxString m_agentName;
     wxChoice* m_workspaces;
     std::vector<std::string> m_workspacePaths;
     wxTextCtrl* m_folder;
     wxCheckBox* m_all;
     wxButton* m_continue;
 #ifdef _WIN32
-    wxButton* m_sandbox;
+    wxButton* m_sandbox = nullptr;
 #endif
     std::string m_session;
 };
@@ -285,7 +296,9 @@ public:
 
         m_type->Bind(wxEVT_RADIOBOX, [this](wxCommandEvent&) { UpdateEnabled(); });
         m_browse->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-            Browse(UsesCodex() ? "Choose a Codex workspace" : "Choose the project folder");
+            const auto* wp = WorkspaceAgentConfig();
+            Browse(wp ? (wp->kind == "antigravity" ? "Choose an Antigravity workspace" : "Choose a Codex workspace")
+                      : "Choose the project folder");
         });
         change->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
             std::string p = m_providerId, m = m_model;
@@ -311,21 +324,25 @@ public:
         c.providerId = m_providerId;
         c.model = m_model;
         c.codexSourceThread = m_codexSourceThread;
+        c.antigravitySourceSession = m_antigravitySourceSession;
         return c;
     }
 
 private:
-    const ProviderConfig* CodexConfig() const {
+    const ProviderConfig* WorkspaceAgentConfig() const {
         const auto& settings = AppSettings();
         const auto* provider = m_providerId.empty() ? settings.DefaultProvider() : settings.FindProvider(m_providerId);
-        return m_type->GetSelection() != 2 && provider && provider->kind == "codex" ? provider : nullptr;
+        return m_type->GetSelection() != 2 && provider &&
+                       (provider->kind == "codex" || provider->kind == "antigravity")
+                   ? provider
+                   : nullptr;
     }
-    bool UsesCodex() const { return CodexConfig() != nullptr; }
+    bool UsesWorkspaceAgent() const { return WorkspaceAgentConfig() != nullptr; }
 
     void UpdateEnabled() {
-        bool codex = UsesCodex();
-        bool workspace = codex || m_type->GetSelection() == 1;
-        m_folderLabel->SetLabel(codex ? "&Workspace:" : "&Folder:");
+        bool workspaceAgent = UsesWorkspaceAgent();
+        bool workspace = workspaceAgent || m_type->GetSelection() == 1;
+        m_folderLabel->SetLabel(workspaceAgent ? "&Workspace:" : "&Folder:");
         m_folderLabel->Enable(workspace);
         m_folder->Enable(workspace);
         m_browse->Enable(workspace);
@@ -368,12 +385,18 @@ private:
     }
 
     void OnOk(wxCommandEvent& e) {
-        if (const auto* provider = CodexConfig()) {
-            CodexWorkspaceDialog setup(this, *provider, Folder(), m_type->GetSelection() == 0);
+        if (const auto* provider = WorkspaceAgentConfig()) {
+            AgentWorkspaceDialog setup(this, *provider, Folder(), m_type->GetSelection() == 0);
             const int answer = setup.ShowModal();
             if (answer == wxID_OK) {
                 m_folder->SetValue(U(setup.Folder()));
-                m_codexSourceThread = setup.Session();
+                if (provider->kind == "antigravity") {
+                    m_antigravitySourceSession = setup.Session();
+                    m_codexSourceThread.clear();
+                } else {
+                    m_codexSourceThread = setup.Session();
+                    m_antigravitySourceSession.clear();
+                }
                 m_type->SetSelection(1);
             }
             if (answer == wxID_OK || answer == wxID_NO) e.Skip();
@@ -417,6 +440,7 @@ private:
     std::string m_providerId;
     std::string m_model;
     std::string m_codexSourceThread;
+    std::string m_antigravitySourceSession;
 };
 
 }  // namespace

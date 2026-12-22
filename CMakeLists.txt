@@ -230,6 +230,7 @@ set(FASTCHAT_CORE_SOURCES
     src/core/providers/claude_code.cpp
     src/core/providers/codex.cpp
     src/core/providers/freebuff.cpp
+    src/core/providers/antigravity.cpp
 )
 if(FASTCHAT_IOS)
     # No programs to run on an iPhone: code conversations, computer use and the

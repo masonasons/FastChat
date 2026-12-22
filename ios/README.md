@@ -17,7 +17,9 @@ date for the SDK in use (`ios/build-core.sh`, a CMake build of the repository's
 ## What it has
 
 - Chats with every provider the desktop has except the coding agents (Claude
-  Code, Codex, Freebuff), which are programs a phone cannot run. The ChatGPT plan
+  Code, Codex, Freebuff, Antigravity), which are programs a phone cannot run;
+  their conversations on your computers can still be reached through remote
+  sessions. The ChatGPT plan
   provider is left out for now: its sign-in waits for the browser on the device's
   own address, not yet done here.
 - The conversations list, pinned first. VoiceOver actions on each: Rename,

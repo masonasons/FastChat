@@ -533,7 +533,7 @@ bool ApplyRemoteSettings(Conversation& c, const json& changes, std::string& erro
             error = "That is not a mode this conversation has.";
             return false;
         }
-        if (ConversationFrame::UsesClaudeCodeFor(c)) s.agentMode = key;
+        if (ConversationFrame::UsesClaudeCodeFor(c) || ConversationFrame::UsesAntigravityFor(c)) s.agentMode = key;
         else s.commandApproval = key;
     }
     if (auto it = changes.find("system_prompt"); it != changes.end()) {

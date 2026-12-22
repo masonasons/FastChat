@@ -108,8 +108,10 @@ struct ConversationSettings {
     std::string commandApproval;           // empty: global; "ask", "auto", "deny"
     std::vector<std::string> codexWritableFolders;
     std::string codexSourceThread;
-    // Claude Code's permission mode: "default" (ask), "acceptEdits", "plan",
-    // "auto", "bypassPermissions", "dontAsk"; empty: from commandApproval.
+    std::string antigravitySourceSession;
+    // Coding agent permission mode: Claude Code ("default", "acceptEdits", "plan",
+    // "auto", "bypassPermissions", "dontAsk") or Antigravity ("default", "accept-edits",
+    // "auto", "plan"); empty: from commandApproval.
     std::string agentMode;
     std::optional<bool> webTools;          // searching the web and reading pages; unset: the global setting
     std::optional<bool> soundsEnabled;

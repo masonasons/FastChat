@@ -511,6 +511,7 @@ void MainFrame::OnNew(wxCommandEvent&) {
     c.settings.providerId = choice.providerId;
     c.settings.model = choice.model;
     c.settings.codexSourceThread = choice.codexSourceThread;
+    c.settings.antigravitySourceSession = choice.antigravitySourceSession;
     if (c.title.empty() && !AppSettings().general.autoTitle) {
         c.title = std::string(c.type == ConversationType::Code ? "Code " : c.type == ConversationType::Computer ? "Computer use " : "Chat ") +
                   FormatLocalTime(NowSeconds());

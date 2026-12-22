@@ -149,11 +149,15 @@ private:
         m_description->SetLabel(k.description);
         m_description->Wrap(600);
         if (setName) m_name->ChangeValue(k.displayName);
-        bool agent = k.style == ApiStyle::ClaudeCode || k.style == ApiStyle::Codex || k.style == ApiStyle::Freebuff;
+        bool agent = k.style == ApiStyle::ClaudeCode || k.style == ApiStyle::Codex ||
+                     k.style == ApiStyle::Freebuff || k.style == ApiStyle::Antigravity;
         m_browseProgram->Show(agent);
         if (agent) {
             const char* program =
-                k.style == ApiStyle::ClaudeCode ? "claude" : k.style == ApiStyle::Codex ? "codex" : "freebuff";
+                k.style == ApiStyle::ClaudeCode ? "claude"
+                : k.style == ApiStyle::Codex    ? "codex"
+                : k.style == ApiStyle::Freebuff ? "freebuff"
+                                                : "agy";
             std::string found = FindProgram(program);
             m_urlLabel->SetLabel("&Program:");
             wxString missing = wxString::Format("Not found: install %s, or choose the program", program);
@@ -168,6 +172,7 @@ private:
         m_admin->Show(admin);
         if (admin) m_adminLabel->SetLabel(wxString(k.adminKeyLabel) + ":");
         if (k.style == ApiStyle::Freebuff) m_keyLabel->SetLabel("API &key (not used; Freebuff uses its own login):");
+        else if (k.style == ApiStyle::Antigravity) m_keyLabel->SetLabel("API &key (not used; Antigravity uses your agy login):");
         else if (agent) m_keyLabel->SetLabel("API &key (optional; empty uses your login):");
         else m_keyLabel->SetLabel(k.needsApiKey ? "API &key:" : "API &key (if the server needs one):");
         const bool chatgpt = std::string(k.key) == "chatgpt";

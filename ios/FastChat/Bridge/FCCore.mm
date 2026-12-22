@@ -123,9 +123,11 @@ std::string FCUntitledName(ConversationType type) {
 }
 
 bool FCPhoneProviderKind(const ProviderKindInfo& k) {
-    // Coding agents run as programs, which a phone cannot run; the ChatGPT plan
+    // Coding agents (Claude Code, Codex, Freebuff, Antigravity) run as programs,
+    // which a phone cannot run; the ChatGPT plan
     // signs in through a browser on this device's own address, not yet done here.
     return k.style != ApiStyle::ClaudeCode && k.style != ApiStyle::Codex && k.style != ApiStyle::Freebuff &&
+           k.style != ApiStyle::Antigravity &&
            std::string(k.key) != "chatgpt";
 }
 
