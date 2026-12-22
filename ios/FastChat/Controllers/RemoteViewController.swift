@@ -133,7 +133,7 @@ final class RemoteViewController: UITableViewController, UITextFieldDelegate {
 
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         if !FCRemote.signedIn { return "Brynify account" }
-        return section == 0 ? "Your computers" : nil
+        return section == 0 ? "Your computers, and those shared with you" : nil
     }
 
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
@@ -197,6 +197,7 @@ final class RemoteViewController: UITableViewController, UITextFieldDelegate {
             let d = devices[indexPath.row]
             content.text = d.name
             var detail = [d.platform].filter { !$0.isEmpty }
+            if d.shared { detail.append("shared by \(d.owner)" + (d.watchOnly ? ", watch only" : "")) }
             detail.append(d.online ? "online" : "offline" + (d.lastSeen.isEmpty ? "" : ", last seen " + d.lastSeen))
             content.secondaryText = detail.joined(separator: ", ")
             cell.accessoryType = d.online ? .disclosureIndicator : .none
@@ -249,9 +250,30 @@ final class RemoteConversationsViewController: UITableViewController {
         super.viewDidLoad()
         refreshControl = UIRefreshControl()
         refreshControl?.addTarget(self, action: #selector(refresh), for: .valueChanged)
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
+        let refreshButton = UIBarButtonItem(
             image: UIImage(systemName: "arrow.clockwise"), style: .plain, target: self, action: #selector(refresh))
-        navigationItem.rightBarButtonItem?.accessibilityLabel = "Refresh"
+        refreshButton.accessibilityLabel = "Refresh"
+        var items = [refreshButton]
+        if !device.watchOnly {
+            let new = UIBarButtonItem(image: UIImage(systemName: "square.and.pencil"), style: .plain,
+                                      target: self, action: #selector(newConversation))
+            new.accessibilityLabel = "New conversation"
+            items.insert(new, at: 0)
+        }
+        navigationItem.rightBarButtonItems = items
+    }
+
+    @objc private func newConversation() {
+        let vc = NewRemoteConversationViewController(device: device) { [weak self] id, title in
+            guard let self, let nav = self.navigationController else { return }
+            let session = FCRemoteSession(device: self.device, conversation: id, title: title)
+            // Back from it comes to this list, not the form.
+            var stack = nav.viewControllers
+            stack.removeLast()
+            stack.append(ChatViewController(session: session))
+            nav.setViewControllers(stack, animated: true)
+        }
+        navigationController?.pushViewController(vc, animated: true)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -269,7 +291,7 @@ final class RemoteConversationsViewController: UITableViewController {
     @objc private func refresh() {
         guard !loading else { return }
         loading = true
-        FCRemote.conversations(on: device.identifier) { [weak self] conversations, error in
+        FCRemote.conversations(on: device) { [weak self] conversations, error in
             guard let self else { return }
             self.loading = false
             self.refreshControl?.endRefreshing()
@@ -307,17 +329,64 @@ final class RemoteConversationsViewController: UITableViewController {
             content.secondaryText = detail(c)
             content.secondaryTextProperties.numberOfLines = 0
             cell.accessoryType = .disclosureIndicator
+            if !device.watchOnly {
+                cell.accessibilityCustomActions = [
+                    voiceOverAction("Rename") { [weak self] in self?.rename(c) },
+                    voiceOverAction(c.pinned ? "Unpin" : "Pin") { [weak self] in self?.togglePin(c) },
+                    voiceOverAction("Delete") { [weak self] in self?.delete(c) },
+                ]
+            }
         }
         cell.contentConfiguration = content
         return cell
+    }
+
+    override func tableView(_ tableView: UITableView,
+                            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard !device.watchOnly, indexPath.row < conversations.count else { return nil }
+        let c = conversations[indexPath.row]
+        return UISwipeActionsConfiguration(actions: [
+            UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, done in
+                self?.delete(c)
+                done(true)
+            },
+            UIContextualAction(style: .normal, title: c.pinned ? "Unpin" : "Pin") { [weak self] _, _, done in
+                self?.togglePin(c)
+                done(true)
+            },
+        ])
+    }
+
+    private func finished(_ said: String) -> (String?) -> Void {
+        { [weak self] error in
+            if let error { self?.showMessage(error) } else { announce(said) }
+            self?.refresh()
+        }
+    }
+
+    private func rename(_ c: FCRemoteConversation) {
+        askText("Rename", initial: c.hasTitle ? c.title : "", placeholder: "Title", done: "Rename") { [weak self] title in
+            guard let self else { return }
+            FCRemote.renameConversation(c.identifier, on: self.device, to: title, completion: self.finished("Renamed"))
+        }
+    }
+
+    private func togglePin(_ c: FCRemoteConversation) {
+        FCRemote.setConversation(c.identifier, on: device, pinned: !c.pinned, completion: finished(c.pinned ? "Unpinned" : "Pinned"))
+    }
+
+    private func delete(_ c: FCRemoteConversation) {
+        confirm("Delete \(c.title) on \(device.name)?", yes: "Delete") { [weak self] in
+            guard let self else { return }
+            FCRemote.deleteConversation(c.identifier, on: self.device, completion: self.finished("Deleted"))
+        }
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: true)
         guard indexPath.row < conversations.count else { return }
         let c = conversations[indexPath.row]
-        let session = FCRemoteSession(device: device.identifier, deviceName: device.name,
-                                      conversation: c.identifier, title: c.title)
+        let session = FCRemoteSession(device: device, conversation: c.identifier, title: c.hasTitle ? c.title : "")
         navigationController?.pushViewController(ChatViewController(session: session), animated: true)
     }
 }

@@ -2,6 +2,7 @@
 
 #import <Foundation/Foundation.h>
 
+#include "core/attachments.h"
 #include "core/conversation.h"
 #include "core/providers/provider.h"
 
@@ -57,3 +58,7 @@ private:
     std::string m_text, m_reasoning;
     bool m_spokeFirst = false;
 };
+
+@class FCAttachment;
+// The file an attachment carries.
+const Attachment& FCAttachmentData(FCAttachment* attachment);

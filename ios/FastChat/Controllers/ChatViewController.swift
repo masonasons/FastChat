@@ -9,6 +9,11 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     private let session: FCConversationSource
     /// A conversation on this phone (nil: on another computer), for what only that can do.
     private var local: FCChatSession? { session as? FCChatSession }
+    /// A conversation on another computer.
+    private var remote: FCRemoteSession? { session as? FCRemoteSession }
+    /// Whether messages can be sent and the conversation changed (not on a
+    /// computer shared to watch only).
+    private var canChange: Bool { local != nil || remote?.watchOnly == false }
     /// The prompt being asked, and what is showing it.
     private var openPrompt: (FCPrompt, UIViewController)?
     private let tableView = UITableView(frame: .zero, style: .plain)
@@ -90,7 +95,7 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         attachButton.menu = attachMenu()
         attachButton.showsMenuAsPrimaryAction = true
         attachButton.setContentHuggingPriority(.required, for: .horizontal)
-        attachButton.isHidden = local == nil  // a remote conversation's files stay on its computer
+        attachButton.isHidden = !canChange
 
         attachmentBar.axis = .vertical
         attachmentBar.spacing = 4
@@ -129,7 +134,8 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
 
         navigationItem.rightBarButtonItem = UIBarButtonItem(
             title: "Conversation", image: UIImage(systemName: "ellipsis.circle"),
-            menu: local != nil ? conversationMenu() : remoteMenu())
+            menu: local != nil ? conversationMenu()
+                : UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in done(self?.remoteMenuItems() ?? []) }]))
         navigationItem.rightBarButtonItem?.accessibilityLabel = "Conversation menu"
         tableView.accessibilityCustomRotors = rotors()
 #if DEBUG
@@ -176,6 +182,9 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         let sent: Bool
         if let local {
             sent = local.sendText(text, attachments: attachments, error: &problem)
+        } else if let remote, !remote.watchOnly {
+            remote.sendText(text, attachments: attachments)
+            sent = true
         } else {
             sent = session.send(text, error: &problem)
         }
@@ -275,11 +284,14 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
 
     private func updateRunning() {
-        stopButton.isHidden = !session.running
+        stopButton.isHidden = !session.running || !canChange
+        // Watch only: nothing to write or attach.
+        for v in [inputView_, sendButton, attachButton] as [UIView] { v.isHidden = !canChange }
     }
 
     private func updateStatus() {
         var parts: [String] = []
+        if remote?.watchOnly == true { parts.append("Watch only") }
         if !session.status.isEmpty { parts.append(session.status) }
         parts.append(session.modelProblem ?? session.modelName)
         statusLabel.text = parts.joined(separator: ". ")
@@ -305,10 +317,60 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
         ])
     }
 
-    private func remoteMenu() -> UIMenu {
-        UIMenu(children: [
-            UIAction(title: "Status", image: UIImage(systemName: "info.circle")) { [weak self] _ in self?.showStatus() },
-        ])
+    /// A conversation on another computer: what can be done to it there.
+    private func remoteMenuItems() -> [UIMenuElement] {
+        let status = UIAction(title: "Status", image: UIImage(systemName: "info.circle")) { [weak self] _ in self?.showStatus() }
+        guard let remote, !remote.watchOnly else { return [status] }
+        let done: (String, String?) -> Void = { [weak self] what, error in
+            if let error { self?.showMessage(error) } else { announce(what) }
+        }
+        return [
+            UIAction(title: "Change model", image: UIImage(systemName: "cpu")) { [weak self] _ in
+                guard let self else { return }
+                let picker = RemoteModelPickerViewController(device: remote.device, allowDefault: true,
+                                                             selectedProvider: remote.providerIdentifier,
+                                                             selectedModel: remote.modelIdentifier) { provider, model in
+                    remote.change(["provider": provider, "model": model]) { done("Model changed", $0) }
+                }
+                self.navigationController?.pushViewController(picker, animated: true)
+            },
+            UIAction(title: "Conversation settings", image: UIImage(systemName: "slider.horizontal.3")) { [weak self] _ in
+                self?.navigationController?.pushViewController(RemoteConversationSettingsViewController(session: remote), animated: true)
+            },
+            UIAction(title: "Rename", image: UIImage(systemName: "pencil")) { [weak self] _ in
+                self?.askText("Rename", initial: remote.hasTitle ? (self?.remoteTitle ?? "") : "", placeholder: "Title",
+                              done: "Rename") { title in
+                    remote.change(["title": title]) { done("Renamed", $0) }
+                }
+            },
+            UIAction(title: remote.pinned ? "Unpin" : "Pin", image: UIImage(systemName: "pin")) { _ in
+                remote.change(["pinned": NSNumber(value: !remote.pinned)]) { done(remote.pinned ? "Pinned" : "Unpinned", $0) }
+            },
+            UIAction(title: "Regenerate the last response", image: UIImage(systemName: "arrow.clockwise")) { _ in
+                remote.edit("regenerate", message: nil) { if let e = $0 { done("", e) } }
+            },
+            UIAction(title: "Compact the conversation", image: UIImage(systemName: "arrow.down.right.and.arrow.up.left")) { _ in
+                remote.edit("compact", message: nil) { if let e = $0 { done("", e) } }
+            },
+            UIAction(title: "Account and credits", image: UIImage(systemName: "creditcard")) { [weak self] _ in
+                remote.account { title, text, error in
+                    if let error { self?.showMessage(error) } else { self?.showText(text ?? "", title: title ?? "Account") }
+                }
+            },
+            status,
+            UIAction(title: "Delete all messages", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                self?.confirm("Delete every message in this conversation, on \(remote.deviceName)?", yes: "Delete all") {
+                    remote.edit("clear", message: nil) { done("Deleted all messages", $0) }
+                }
+            },
+        ]
+    }
+
+    /// The conversation's own title (without "on its computer").
+    private var remoteTitle: String {
+        guard let remote else { return "" }
+        let suffix = " on " + remote.deviceName
+        return remote.title.hasSuffix(suffix) ? String(remote.title.dropLast(suffix.count)) : remote.title
     }
 
     private func changeModel() {
@@ -464,17 +526,26 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
                 }
             })
         }
-        if local != nil && m.kind == .user {
+        if canChange && m.kind == .user {
             list.append(voiceOverAction("Edit and send again") { [weak self] in self?.edit(m) })
         }
-        if local != nil && m.kind == .assistant {
-            list.append(voiceOverAction("Regenerate") { [weak self] in self?.local?.regenerate(from: m) })
+        if canChange && m.kind == .assistant {
+            list.append(voiceOverAction("Regenerate") { [weak self] in
+                guard let self else { return }
+                if let local = self.local {
+                    local.regenerate(from: m)
+                } else {
+                    self.remote?.edit("regenerate_from", message: m) { [weak self] error in
+                        if let error { self?.showMessage(error) }
+                    }
+                }
+            })
         }
         if !m.details.isEmpty {
             list.append(voiceOverAction("Details") { [weak self] in self?.showText(m.details, title: "Details") })
         }
         list.append(voiceOverAction("Share") { [weak self] in self?.share(m) })
-        if local != nil {
+        if canChange {
             list.append(voiceOverAction("Delete") { [weak self] in self?.delete(m, andAfter: false) })
             list.append(voiceOverAction("Delete this and everything after it") { [weak self] in self?.delete(m, andAfter: true) })
         }
@@ -494,6 +565,30 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
 
     private func edit(_ m: FCMessage) {
+        if let remote {
+            // There: it and what came after go; its text comes back here to edit.
+            let go: () -> Void = { [weak self] in
+                self?.withFull(m) { full in
+                    remote.edit("truncate_from", message: full) { error in
+                        guard let self else { return }
+                        if let error {
+                            self.showMessage(error)
+                            return
+                        }
+                        self.inputView_.text = full.text
+                        self.textViewDidChange(self.inputView_)
+                        self.inputView_.becomeFirstResponder()
+                        if full.attachmentCount > 0 { announce("Its attachments stay on \(remote.deviceName); attach them again") }
+                    }
+                }
+            }
+            if FCCore.confirmDeletes {
+                confirm("Editing this message removes it and everything after it, on \(remote.deviceName).", yes: "Edit", action: go)
+            } else {
+                go()
+            }
+            return
+        }
         guard let session = local else { return }
         let go = { [weak self] in
             guard let self else { return }
@@ -511,6 +606,23 @@ final class ChatViewController: UIViewController, UITableViewDataSource, UITable
     }
 
     private func delete(_ m: FCMessage, andAfter: Bool) {
+        if let remote {
+            if remote.running {
+                showMessage("Stop the response before deleting messages.")
+                return
+            }
+            let go = { [weak self] in
+                remote.edit(andAfter ? "delete_after" : "delete", message: m) { error in
+                    if let error { self?.showMessage(error) } else { announce("Deleted") }
+                }
+            }
+            if FCCore.confirmDeletes {
+                confirm(andAfter ? "Delete this message and everything after it?" : "Delete this message?", yes: "Delete", action: go)
+            } else {
+                go()
+            }
+            return
+        }
         guard let session = local else { return }
         if session.running {
             showMessage("Stop the response before deleting messages.")

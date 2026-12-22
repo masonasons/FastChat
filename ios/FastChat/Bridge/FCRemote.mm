@@ -47,6 +47,29 @@ void SignedOutHere() {
 
 }  // namespace
 
+@interface FCDevice ()
+@property (nonatomic, readonly) std::string deviceId;
+@property (nonatomic, readonly) std::string ownerId;
+@end
+
+// Ask a computer (one shared with this account goes through its owner), on a
+// worker thread; `done` on the main thread.
+static void AskOn(FCDevice* device, const std::string& action, const json& data, int timeoutSec,
+                  void (^done)(BrynifyResult r)) {
+    BrynifyClient client = Client();
+    std::string id = device.deviceId, owner = device.ownerId;
+    std::thread([client, id, owner, action, data, timeoutSec, done]() {
+        BrynifyResult r = client.Ask(id, action, data, timeoutSec, nullptr, owner);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            done(r);
+        });
+    }).detach();
+}
+
+static NSString* ErrorOf(const BrynifyResult& r) {
+    return r.ok ? nil : FCStr(r.error.empty() ? std::string("No answer") : r.error);
+}
+
 @implementation FCDevice
 - (instancetype)initWithJson:(const json&)d {
     if ((self = [super init])) {
@@ -56,6 +79,32 @@ void SignedOutHere() {
         _online = JsonBool(d, "online");
         int64_t seen = ParseUtc(JsonStr(d, "last_seen_at"));
         _lastSeen = seen ? FCStr(FormatAgo(seen, NowSeconds())) : @"";
+        _shared = JsonBool(d, "shared");
+        _owner = FCStr(_shared ? JsonStr(d, "owner") : std::string());
+        _watchOnly = _shared && JsonStr(d, "access") == "view";
+        _deviceId = JsonStr(d, "device_id");
+        _ownerId = FCCpp(_owner);
+    }
+    return self;
+}
+@end
+
+@implementation FCRemoteProvider
+- (instancetype)initWithJson:(const json&)p {
+    if ((self = [super init])) {
+        _identifier = FCStr(JsonStr(p, "id"));
+        _name = FCStr(JsonStr(p, "name"));
+        _defaultModel = FCStr(JsonStr(p, "default_model"));
+    }
+    return self;
+}
+@end
+
+@implementation FCRemoteChoice
+- (instancetype)initWithKey:(const std::string&)key label:(const std::string&)label {
+    if ((self = [super init])) {
+        _key = FCStr(key);
+        _label = FCStr(label);
     }
     return self;
 }
@@ -67,6 +116,7 @@ void SignedOutHere() {
         _identifier = JsonInt(c, "id");
         ConversationType type = ConversationTypeFromKey(JsonStr(c, "type", "chat"));
         std::string title = JsonStr(c, "title");
+        _hasTitle = !title.empty();
         if (title.empty()) {
             std::string folder = JsonStr(c, "folder");
             title = type == ConversationType::Code && !folder.empty()
@@ -143,23 +193,73 @@ void SignedOutHere() {
     }).detach();
 }
 
-+ (void)conversationsOn:(NSString*)deviceId completion:(void (^)(NSArray<FCRemoteConversation*>*, NSString*))completion {
-    BrynifyClient client = Client();
-    std::string device = FCCpp(deviceId);
-    std::thread([client, device, completion]() {
-        BrynifyResult r = client.Ask(device, remote::kList, json::object(), 20);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!r.ok) {
-                completion(@[], FCStr(r.error));
-                return;
++ (void)conversationsOn:(FCDevice*)device completion:(void (^)(NSArray<FCRemoteConversation*>*, NSString*))completion {
+    AskOn(device, remote::kList, json::object(), 20, ^(BrynifyResult r) {
+        if (!r.ok) {
+            completion(@[], ErrorOf(r));
+            return;
+        }
+        NSMutableArray* out = [NSMutableArray array];
+        if (auto it = r.data.find("conversations"); it != r.data.end() && it->is_array()) {
+            for (const auto& c : *it) [out addObject:[[FCRemoteConversation alloc] initWithJson:c]];
+        }
+        completion(out, nil);
+    });
+}
+
++ (void)providersOn:(FCDevice*)device
+         completion:(void (^)(NSArray<FCRemoteProvider*>*, NSString*, NSString*, NSString*))completion {
+    AskOn(device, remote::kModels, json::object(), remote::kAskTimeoutSec, ^(BrynifyResult r) {
+        NSMutableArray* out = [NSMutableArray array];
+        if (auto it = r.data.find("providers"); r.ok && it != r.data.end() && it->is_array()) {
+            for (const auto& p : *it) [out addObject:[[FCRemoteProvider alloc] initWithJson:p]];
+        }
+        completion(out, FCStr(JsonStr(r.data, "default")), FCStr(JsonStr(r.data, "code_folder")), ErrorOf(r));
+    });
+}
+
++ (void)modelsOn:(FCDevice*)device provider:(NSString*)providerId completion:(void (^)(NSArray<FCModel*>*, NSString*))completion {
+    AskOn(device, remote::kModels, {{"provider", FCCpp(providerId)}}, remote::kAskTimeoutSec, ^(BrynifyResult r) {
+        std::vector<ModelInfo> models;
+        if (auto it = r.data.find("models"); r.ok && it != r.data.end() && it->is_array()) {
+            for (const auto& m : *it) {
+                ModelInfo info;
+                info.id = JsonStr(m, "id");
+                info.name = JsonStr(m, "name", info.id);
+                models.push_back(info);
             }
-            NSMutableArray* out = [NSMutableArray array];
-            if (auto it = r.data.find("conversations"); it != r.data.end() && it->is_array()) {
-                for (const auto& c : *it) [out addObject:[[FCRemoteConversation alloc] initWithJson:c]];
-            }
-            completion(out, nil);
-        });
-    }).detach();
+        }
+        completion(FCModels(models), ErrorOf(r));
+    });
+}
+
++ (void)newConversationOn:(FCDevice*)device
+                     type:(NSString*)type
+                    title:(NSString*)title
+                   folder:(NSString*)folder
+                 provider:(NSString*)providerId
+                    model:(NSString*)model
+               completion:(void (^)(int64_t, NSString*))completion {
+    json data = {{"type", FCCpp(type)}, {"title", FCCpp(title)}, {"folder", FCCpp(folder)},
+                 {"provider", FCCpp(providerId)}, {"model", FCCpp(model)}};
+    AskOn(device, remote::kNew, data, remote::kAskTimeoutSec, ^(BrynifyResult r) {
+        completion(r.ok ? JsonInt(r.data, "conv") : 0, ErrorOf(r));
+    });
+}
+
++ (void)renameConversation:(int64_t)conversation on:(FCDevice*)device to:(NSString*)title completion:(void (^)(NSString*))completion {
+    AskOn(device, remote::kSet, {{"conv", conversation}, {"title", FCCpp(title)}}, remote::kAskTimeoutSec,
+          ^(BrynifyResult r) { completion(ErrorOf(r)); });
+}
+
++ (void)setConversation:(int64_t)conversation on:(FCDevice*)device pinned:(BOOL)pinned completion:(void (^)(NSString*))completion {
+    AskOn(device, remote::kSet, {{"conv", conversation}, {"pinned", static_cast<bool>(pinned)}}, remote::kAskTimeoutSec,
+          ^(BrynifyResult r) { completion(ErrorOf(r)); });
+}
+
++ (void)deleteConversation:(int64_t)conversation on:(FCDevice*)device completion:(void (^)(NSString*))completion {
+    AskOn(device, remote::kDelete, {{"conv", conversation}}, remote::kAskTimeoutSec,
+          ^(BrynifyResult r) { completion(ErrorOf(r)); });
 }
 
 @end
@@ -167,6 +267,9 @@ void SignedOutHere() {
 // ---------------------------------------------------------------------------
 
 @implementation FCRemoteSession {
+    FCDevice* _deviceObj;
+    json _details;           // what can be set on it there (null until the first watch)
+    bool _watchOnlyAccess;
     std::string _device;
     std::string _deviceNameStr;
     int64_t _conv;
@@ -197,13 +300,12 @@ void SignedOutHere() {
 
 @synthesize delegate = _delegate;
 
-- (instancetype)initWithDevice:(NSString*)deviceId
-                    deviceName:(NSString*)deviceName
-                  conversation:(int64_t)conversationId
-                         title:(NSString*)title {
+- (instancetype)initWithDevice:(FCDevice*)device conversation:(int64_t)conversationId title:(NSString*)title {
     if ((self = [super init])) {
-        _device = FCCpp(deviceId);
-        _deviceNameStr = FCCpp(deviceName);
+        _deviceObj = device;
+        _watchOnlyAccess = device.watchOnly;
+        _device = device.deviceId;
+        _deviceNameStr = FCCpp(device.name);
         _conv = conversationId;
         _title = FCCpp(title);
         _rows = @[];
@@ -220,6 +322,97 @@ void SignedOutHere() {
 }
 
 - (NSString*)deviceName { return FCStr(_deviceNameStr); }
+- (FCDevice*)device { return _deviceObj; }
+- (int64_t)conversationIdentifier { return _conv; }
+- (BOOL)watchOnly { return _watchOnlyAccess; }
+
+// ---- What it is set to there
+
+- (BOOL)hasDetails { return _details.is_object(); }
+- (BOOL)pinned { return JsonBool(_details, "pinned"); }
+- (NSString*)providerIdentifier { return FCStr(JsonStr(_details, "provider_id")); }
+- (NSString*)modelIdentifier { return FCStr(JsonStr(_details, "model_id")); }
+- (NSString*)reasoningEffort { return FCStr(JsonStr(_details, "effort")); }
+- (NSArray<NSString*>*)effortChoices {
+    NSMutableArray* out = [NSMutableArray array];
+    if (auto it = _details.find("effort_levels"); _details.is_object() && it != _details.end() && it->is_array()) {
+        for (const auto& e : *it) {
+            if (e.is_string()) [out addObject:FCStr(e.get<std::string>())];
+        }
+    }
+    return out;
+}
+- (NSString*)effortDefault { return FCStr(JsonStr(_details, "effort_default")); }
+- (NSString*)permission { return FCStr(JsonStr(_details, "permission")); }
+- (NSArray<FCRemoteChoice*>*)permissions {
+    NSMutableArray* out = [NSMutableArray array];
+    if (auto it = _details.find("permissions"); _details.is_object() && it != _details.end() && it->is_array()) {
+        for (const auto& p : *it) [out addObject:[[FCRemoteChoice alloc] initWithKey:JsonStr(p, "key") label:JsonStr(p, "label")]];
+    }
+    return out;
+}
+- (json)settingsJson {
+    auto it = _details.is_object() ? _details.find("settings") : _details.end();
+    return _details.is_object() && it != _details.end() && it->is_object() ? *it : json::object();
+}
+- (NSString*)systemPrompt {
+    json s = [self settingsJson];
+    return s.contains("system_prompt") && s["system_prompt"].is_string() ? FCStr(s["system_prompt"].get<std::string>()) : nil;
+}
+- (NSString*)defaultSystemPrompt { return FCStr(JsonStr([self settingsJson], "default_system_prompt")); }
+- (NSNumber*)temperature {
+    json s = [self settingsJson];
+    return s.contains("temperature") && s["temperature"].is_number() ? @(s["temperature"].get<double>()) : nil;
+}
+- (NSNumber*)maxTokens {
+    json s = [self settingsJson];
+    return s.contains("max_tokens") && s["max_tokens"].is_number_integer() ? @(s["max_tokens"].get<int64_t>()) : nil;
+}
+- (NSNumber*)webTools {
+    json s = [self settingsJson];
+    return s.contains("web_tools") && s["web_tools"].is_boolean() ? @(s["web_tools"].get<bool>()) : nil;
+}
+- (BOOL)defaultWebTools { return JsonBool([self settingsJson], "default_web_tools", true); }
+
+// ---- Changing it there
+
+- (void)change:(NSDictionary<NSString*, id>*)changes completion:(void (^)(NSString*))completion {
+    json data = {{"conv", _conv}};
+    for (NSString* key in changes) {
+        id v = changes[key];
+        std::string k = FCCpp(key);
+        if ([v isKindOfClass:[NSNull class]]) data[k] = nullptr;
+        else if ([v isKindOfClass:[NSString class]]) data[k] = FCCpp(v);
+        else if ([v isKindOfClass:[NSNumber class]]) {
+            NSNumber* n = v;
+            const char* type = n.objCType;
+            if (strcmp(type, @encode(BOOL)) == 0 || strcmp(type, "c") == 0 || n == (id)kCFBooleanTrue || n == (id)kCFBooleanFalse) {
+                data[k] = static_cast<bool>(n.boolValue);
+            } else if (strcmp(type, "d") == 0 || strcmp(type, "f") == 0) {
+                data[k] = n.doubleValue;
+            } else {
+                data[k] = static_cast<int64_t>(n.longLongValue);
+            }
+        }
+    }
+    __weak FCRemoteSession* weakSelf = self;
+    AskOn(_deviceObj, remote::kSet, data, remote::kAskTimeoutSec, ^(BrynifyResult r) {
+        if (!r.ok) [weakSelf setStatusText:r.error];
+        completion(ErrorOf(r));
+    });
+}
+
+- (void)edit:(NSString*)op message:(FCMessage*)message completion:(void (^)(NSString*))completion {
+    json data = {{"conv", _conv}, {"op", FCCpp(op)}, {"id", message ? message.identifier : 0}};
+    AskOn(_deviceObj, remote::kEdit, data, remote::kAskTimeoutSec, ^(BrynifyResult r) { completion(ErrorOf(r)); });
+}
+
+- (void)accountWithCompletion:(void (^)(NSString*, NSString*, NSString*))completion {
+    AskOn(_deviceObj, remote::kAccount, {{"conv", _conv}}, remote::kAskTimeoutSec, ^(BrynifyResult r) {
+        if (!r.ok) completion(nil, nil, ErrorOf(r));
+        else completion(FCStr(JsonStr(r.data, "title", "Account")), FCStr(JsonStr(r.data, "text")), nil);
+    });
+}
 - (NSString*)title { return FCStr((_title.empty() ? std::string("Untitled") : _title) + " on " + _deviceNameStr); }
 - (BOOL)hasTitle { return !_title.empty(); }
 - (NSArray<FCMessage*>*)messages { return _rows; }
@@ -269,15 +462,7 @@ void SignedOutHere() {
 // Asking the other computer
 
 - (void)ask:(const char*)action data:(json)data done:(void (^)(BrynifyResult r))done {
-    BrynifyClient client = Client();
-    std::string device = _device;
-    std::string a = action;
-    std::thread([client, device, a, data, done]() {
-        BrynifyResult r = client.Ask(device, a, data, remote::kAskTimeoutSec);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            done(r);
-        });
-    }).detach();
+    AskOn(_deviceObj, action, data, remote::kAskTimeoutSec, done);
 }
 
 - (void)start {
@@ -369,6 +554,8 @@ void SignedOutHere() {
         for (const auto& j : *it) incoming.push_back(remote::MessageFromJson(j));
     }
     _generation = JsonInt(r, "generation", -1);
+    if (auto it = r.find("details"); it != r.end() && it->is_object()) _details = *it;
+    if (r.contains("access")) _watchOnlyAccess = JsonStr(r, "access") == "view";
     if (JsonBool(r, "reset")) {
         int64_t omitted = JsonInt(r, "omitted");
         _count = omitted + static_cast<int64_t>(incoming.size());
@@ -535,15 +722,54 @@ void SignedOutHere() {
 // Sending, stopping, whole messages
 
 - (BOOL)send:(NSString*)text error:(NSString**)error {
+    if (_watchOnlyAccess) {
+        if (error) *error = FCStr(_deviceNameStr + " is shared with you to watch only.");
+        return NO;
+    }
+    if (Trim(FCCpp(text)).empty()) return NO;
+    [self sendText:text attachments:@[]];
+    return YES;
+}
+
+- (void)sendText:(NSString*)text attachments:(NSArray<FCAttachment*>*)attachments {
     std::string message = FCCpp(text);
-    if (Trim(message).empty()) return NO;
-    [self setStatusText:"Sending to " + _deviceNameStr];
+    std::vector<Attachment> files;
+    for (FCAttachment* a in attachments) files.push_back(FCAttachmentData(a));
+    if (Trim(message).empty() && files.empty()) return;
+    [self setStatusText:files.empty() ? "Sending to " + _deviceNameStr
+                                      : "Sending " + std::to_string(files.size()) + (files.size() == 1 ? " file" : " files") +
+                                            " to " + _deviceNameStr];
     [self notify:EventId::MessageSent];
     __weak FCRemoteSession* weakSelf = self;
     std::string device = _deviceNameStr;
-    [self ask:remote::kSend
-         data:{{"conv", _conv}, {"text", message}}
-         done:^(BrynifyResult r) {
+    BrynifyClient client = Client();
+    std::string to = _device, owner = _deviceObj.ownerId;
+    int64_t conv = _conv;
+    std::thread([client, to, owner, conv, message, files, weakSelf, device]() {
+        // Each file goes ahead a piece at a time; then the message, naming them.
+        BrynifyResult r;
+        json sent = json::array();
+        for (const auto& a : files) {
+            std::string upload = NewId();
+            size_t offset = 0;
+            do {
+                std::string piece = a.data.substr(offset, remote::kUploadPiece);
+                r = client.Ask(to, remote::kUpload,
+                               {{"upload", upload}, {"name", a.name}, {"offset", offset}, {"data", Base64Encode(piece)}},
+                               remote::kAskTimeoutSec, nullptr, owner);
+                if (!r.ok) break;
+                offset += piece.size();
+            } while (offset < a.data.size());
+            if (!r.ok) break;
+            sent.push_back({{"upload", upload}, {"name", a.name}});
+        }
+        if (files.empty() || r.ok) {
+            json data = {{"conv", conv}, {"text", message}};
+            if (!sent.empty()) data["attachments"] = sent;
+            r = client.Ask(to, remote::kSend, data, remote::kAskTimeoutSec, nullptr, owner);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            void (^done)(BrynifyResult) = ^(BrynifyResult r) {
              FCRemoteSession* s = weakSelf;
              if (!s) return;
              if (r.ok) {
@@ -556,8 +782,10 @@ void SignedOutHere() {
                  [s notify:EventId::ResponseError with:ctx];
                  [s.delegate session:s didFinishWithOutcome:FCOutcomeFailed error:FCStr("Not sent: " + r.error) responseText:@""];
              }
-         }];
-    return YES;
+            };
+            done(r);
+        });
+    }).detach();
 }
 
 - (void)stop {
@@ -577,15 +805,15 @@ void SignedOutHere() {
     }
     // Long messages came cut short: the rest is on the other computer.
     BrynifyClient client = Client();
-    std::string device = _device;
+    std::string device = _device, owner = _deviceObj.ownerId;
     int64_t conv = _conv, id = message.identifier;
     [self setStatusText:"Getting the whole message from " + _deviceNameStr];
     __weak FCRemoteSession* weakSelf = self;
-    std::thread([client, device, conv, id, completion, weakSelf]() {
+    std::thread([client, device, owner, conv, id, completion, weakSelf]() {
         std::string all, error;
         for (int pieces = 0; pieces < 1000; pieces++) {
             BrynifyResult r = client.Ask(device, remote::kMessage, {{"conv", conv}, {"id", id}, {"offset", all.size()}},
-                                         remote::kAskTimeoutSec);
+                                         remote::kAskTimeoutSec, nullptr, owner);
             if (!r.ok) {
                 error = r.error;
                 break;

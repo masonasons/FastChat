@@ -44,11 +44,18 @@ date for the SDK in use (`ios/build-core.sh`, a CMake build of the repository's
 - The app icon is drawn by `ios/scripts/make-icon.py` (Pillow); replace
   `AppIcon.png` with other artwork of the same size whenever there is some.
 - Remote sessions: sign in with the Brynify account your computers use, choose a
-  computer, then one of its conversations. It opens as an ordinary conversation:
-  the messages, the response streaming in, sending (as if typed there),
-  stopping, long messages brought over whole, and approvals, questions and plans
-  to answer, which close when they are answered on the computer. The phone only
-  reaches the computers; it shares nothing of its own.
+  computer (yours, or one another account shares with you, shown with whose it
+  is), then one of its conversations, or start a new one there (a chat, code in
+  a folder there, or computer use, with any of its models). Rename, pin and
+  delete its conversations from the list. A conversation opens as an ordinary
+  one: the messages, the response streaming in, sending with attachments (as if
+  typed there), stopping, long messages brought over whole, approvals, questions
+  and plans to answer (closed when answered on the computer), and changes made
+  there: the model, reasoning effort, permission mode, its own settings,
+  renaming, pinning, regenerating, compacting, editing and resending, deleting
+  messages, clearing, and the provider's account details. A computer shared to
+  watch only shows its conversations without the message box or changes. The
+  phone only reaches computers; it shares nothing of its own.
 
 ## TestFlight
 
@@ -91,4 +98,5 @@ new conversation. The remote sessions test needs a local Brynify server
 (`tests/brynify_local.py`) and a desktop FastChat sharing a conversation called
 "Desk test chat" from a computer called "Test Mac", whose model is the mock;
 pass the server with `TEST_RUNNER_FC_BRYNIFY_URL` and `TEST_RUNNER_FC_BRYNIFY_KEY`
-(it is skipped without them).
+(they are skipped without them). The watch-only test also needs Test Mac shared
+with the server's account `other` to watch only.

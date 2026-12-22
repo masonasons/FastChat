@@ -214,6 +214,10 @@ FCMessage* FCMakeMessage(const Message& m) {
 - (BOOL)isImage { return _a.IsImageOrPdf() && _a.mediaType != "application/pdf"; }
 @end
 
+const Attachment& FCAttachmentData(FCAttachment* attachment) {
+    return attachment->_a;
+}
+
 @implementation FCChatSession {
     Conversation _conv;
     std::vector<Message> _all;       // every message, as in the database
