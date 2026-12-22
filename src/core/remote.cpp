@@ -146,14 +146,19 @@ std::vector<AgentQuestion> QuestionsFromJson(const json& j) {
     return out;
 }
 
+bool Allowed(const std::string& access, const std::string& action) {
+    if (access != "view") return true;
+    return action == kList || action == kWatch || action == kMessage;
+}
+
 std::string ViewRev(const HostView& v) {
     size_t count = v.messages ? v.messages->size() : 0;
     int64_t last = count ? v.messages->back().id : 0;
     std::string s = std::to_string(count) + "|" + std::to_string(last) + "|" + (v.running ? "1" : "0") + "|" +
-                    std::to_string(v.turn) + "|" + std::to_string(v.text.size()) + "|" +
+                    std::to_string(v.turn) + "|" + std::to_string(v.generation) + "|" + std::to_string(v.text.size()) + "|" +
                     std::to_string(v.reasoning.size()) + "|" + v.status + "|" + v.runningTool + "|" +
                     JsonStr(v.prompt, "id") + "|" + v.title + "|" + v.outcome + "|" + v.error + "|" + v.model + "|" +
-                    v.provider;
+                    v.provider + "|" + (v.details.is_null() ? std::string() : JsonDump(v.details));
     for (const auto& f : v.statusBar) s += "|" + f;
     char hex[32];
     std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(std::hash<std::string>{}(s)));
@@ -162,6 +167,7 @@ std::string ViewRev(const HostView& v) {
 
 json WatchFromToJson(const WatchFrom& from) {
     return {{"initial", from.initial}, {"count", from.count}, {"after", from.after}, {"turn", from.turn},
+            {"generation", from.generation},
             {"text_len", from.textLen}, {"reasoning_len", from.reasoningLen}, {"rev", from.rev}, {"wait", from.wait}};
 }
 
@@ -171,6 +177,7 @@ WatchFrom WatchFromJson(const json& j) {
     f.count = std::max<int64_t>(0, JsonInt(j, "count"));
     f.after = JsonInt(j, "after");
     f.turn = JsonInt(j, "turn", -1);
+    f.generation = JsonInt(j, "generation", -1);
     f.textLen = static_cast<size_t>(std::max<int64_t>(0, JsonInt(j, "text_len")));
     f.reasoningLen = static_cast<size_t>(std::max<int64_t>(0, JsonInt(j, "reasoning_len")));
     f.rev = JsonStr(j, "rev");
@@ -197,12 +204,17 @@ json BuildWatchReply(const HostView& v, const WatchFrom& from,
               {"outcome", v.outcome},
               {"error", v.error},
               {"prompt", v.prompt},
-              {"count", static_cast<int64_t>(msgs.size())}};
+              {"details", v.details},
+              {"count", static_cast<int64_t>(msgs.size())},
+              {"generation", v.generation}};
     size_t used = JsonDump(r).size() + 64;
     bool more = false;
 
     // Messages first: the controller is behind on what is settled.
-    bool consistent = !from.initial && from.count <= static_cast<int64_t>(msgs.size()) &&
+    // (Ids can come back after a removal: a controller that knows the generation
+    // starts over when it has moved on.)
+    bool consistent = !from.initial && (from.generation < 0 || from.generation == v.generation) &&
+                      from.count <= static_cast<int64_t>(msgs.size()) &&
                       (from.count == 0 || msgs[static_cast<size_t>(from.count - 1)].id == from.after);
     json list = json::array();
     auto sized = [&](size_t i) {

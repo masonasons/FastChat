@@ -158,6 +158,23 @@ BrynifyResult BrynifyClient::Devices() const {
     return Call("GET", "/devices");
 }
 
+BrynifyResult BrynifyClient::Shares(const std::string& deviceId) const {
+    return Call("GET", "/devices/" + UrlEncode(deviceId) + "/shares");
+}
+
+BrynifyResult BrynifyClient::Share(const std::string& deviceId, const std::string& user, const std::string& access) const {
+    return Call("POST", "/devices/" + UrlEncode(deviceId) + "/shares", {{"username", user}, {"access", access}});
+}
+
+BrynifyResult BrynifyClient::SetShareAccess(const std::string& deviceId, const std::string& user,
+                                            const std::string& access) const {
+    return Call("PATCH", "/devices/" + UrlEncode(deviceId) + "/shares/" + UrlEncode(user), {{"access", access}});
+}
+
+BrynifyResult BrynifyClient::Unshare(const std::string& deviceId, const std::string& user) const {
+    return Call("DELETE", "/devices/" + UrlEncode(deviceId) + "/shares/" + UrlEncode(user));
+}
+
 BrynifyResult BrynifyClient::Inbox(int wait, const std::atomic<bool>* cancel) const {
     return Call("GET", "/inbox?wait=" + std::to_string(wait), nullptr, wait, cancel);
 }
@@ -170,7 +187,7 @@ BrynifyResult BrynifyClient::Reply(const std::string& requestId, const json& dat
 }
 
 BrynifyResult BrynifyClient::Ask(const std::string& toDevice, const std::string& action, const json& data,
-                                 int timeoutSec, const std::atomic<bool>* cancel) const {
+                                 int timeoutSec, const std::atomic<bool>* cancel, const std::string& owner) const {
     using Clock = std::chrono::steady_clock;
     auto deadline = Clock::now() + std::chrono::seconds(std::max(1, timeoutSec));
     auto left = [&]() {
@@ -180,6 +197,7 @@ BrynifyResult BrynifyClient::Ask(const std::string& toDevice, const std::string&
                  {"data", data},       {"want_reply", true},
                  {"ttl", std::max(30, timeoutSec + 10)},
                  {"wait", std::clamp(timeoutSec, 1, 25)}};
+    if (!owner.empty()) body["owner"] = owner;
     BrynifyResult r = Call("POST", "/requests", body, std::clamp(timeoutSec, 1, 25), cancel);
     if (!r.ok) {
         if (r.code == "not_found") r.error = "That computer is not one of your devices any more.";

@@ -33,6 +33,8 @@ public:
     // for another computer without taking the focus here.
     ConversationFrame* FindOpen(int64_t id) const;
     ConversationFrame* OpenConversationQuietly(int64_t id);
+    // Delete a conversation without asking (another computer asked, and asked its user).
+    bool RemoveConversation(int64_t id);
     // Called by conversation windows.
     void ConversationChanged(int64_t id);
     void ConversationClosed(int64_t id);

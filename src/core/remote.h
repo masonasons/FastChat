@@ -15,7 +15,19 @@
 //   stop     the response
 //   answer   an approval or question waiting there
 //   message  one message's whole text, a piece at a time (watch cuts long ones)
+//   new      a new conversation there
+//   models   its providers, and one provider's models
+//   set      change a conversation: name, pinned, model, effort, permission
+//            mode, system prompt, temperature, maximum tokens, web tools
+//   edit     delete messages, edit and resend, regenerate, compact, clear
+//   upload   a file for the next message, a piece at a time
+//   delete   a conversation
+//   account  the account and credits of a conversation's provider
 // Every answer stays under Brynify's 64 KB for a request's reply.
+//
+// Requests from another account the computer is shared with carry its access
+// (Brynify passes it on): "view" may only list, watch and read; "control" and
+// the computer's own account ("owner") may do everything.
 
 #include "core/conversation.h"
 #include "core/providers/provider.h"
@@ -34,6 +46,16 @@ inline constexpr const char* kSend = "fastchat.send";
 inline constexpr const char* kStop = "fastchat.stop";
 inline constexpr const char* kAnswer = "fastchat.answer";
 inline constexpr const char* kMessage = "fastchat.message";
+inline constexpr const char* kNew = "fastchat.new";
+inline constexpr const char* kModels = "fastchat.models";
+inline constexpr const char* kSet = "fastchat.set";
+inline constexpr const char* kEdit = "fastchat.edit";
+inline constexpr const char* kUpload = "fastchat.upload";
+inline constexpr const char* kDelete = "fastchat.delete";
+inline constexpr const char* kAccount = "fastchat.account";
+
+// Whether `access` ("owner", "control", "view") may do `action`.
+bool Allowed(const std::string& access, const std::string& action);
 
 constexpr size_t kReplyBudget = 48 * 1024;   // a reply's JSON
 constexpr size_t kContentCap = 12 * 1024;    // a message's text in a watch reply
@@ -44,6 +66,8 @@ constexpr size_t kStreamCap = 16 * 1024;     // the response streaming in, per r
 constexpr size_t kChunk = 40 * 1024;         // a whole message's text, per piece
 constexpr int kWatchHoldSec = 20;            // a watch with nothing new waits this long
 constexpr int kAskTimeoutSec = 30;           // how long a controller waits for an answer
+constexpr size_t kUploadPiece = 36 * 1024;   // a file's bytes per upload request (base64 makes it 48 KB)
+constexpr size_t kMaxUpload = 20 * 1024 * 1024;  // the largest file sent to another computer
 
 // A message as it travels. Long text is cut (full = false) and marked so; the
 // display name of the model that wrote it goes with it.
@@ -72,9 +96,11 @@ struct HostView {
     std::string status;                   // "Thinking", "Running command: ..."
     std::string runningTool;
     int64_t turn = 0;                     // which streamed step: it starts over with each
+    int64_t generation = 0;               // goes up whenever messages are removed (their ids can come back)
     std::string streamName;               // the model's name
     std::string text, reasoning;          // streamed so far in this step
     json prompt;                          // an approval or question waiting (null: none)
+    json details;                         // what can be set on it there (effort, permission modes, settings)
     std::string outcome;                  // the last response: "done", "stopped", "failed" ("" none yet)
     std::string error;
 };
@@ -89,6 +115,7 @@ struct WatchFrom {
     int64_t count = 0;         // how many messages it has (counting those left out at the start)
     int64_t after = 0;         // the id of its last one
     int64_t turn = -1;         // the streamed step it has
+    int64_t generation = -1;   // the host's generation it has (-1: not known; older controllers)
     size_t textLen = 0, reasoningLen = 0;
     std::string rev;
     int wait = kWatchHoldSec;
@@ -98,7 +125,7 @@ WatchFrom WatchFromJson(const json& j);
 
 // The answer to a watch: everything the controller lacks, within the budget.
 //   rev, title, type, folder, model, provider, provider_kind, status_bar, running, status, running_tool,
-//   outcome, error, prompt, count (messages on the host),
+//   outcome, error, prompt, details, count (messages on the host),
 //   reset + omitted (the controller should start over from these messages;
 //   that many older ones are left out), messages, stream {turn, name,
 //   text_from, text, reasoning_from, reasoning}, more (ask again at once).

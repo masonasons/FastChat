@@ -397,6 +397,10 @@ bool EditProvider(wxWindow* parent, ProviderConfig& config, bool adding) {
     return dlg.ShowModal() == wxID_OK;
 }
 
+std::string AccountText(const ProviderConfig& config, const AccountInfo& info) {
+    return FormatAccount(config, info);
+}
+
 void ShowAccountInfo(wxWindow* parent, const ProviderConfig& config) {
     wxBusyCursor busy;
     wxWindowDisabler disabler;

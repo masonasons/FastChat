@@ -466,6 +466,19 @@ ConversationFrame* MainFrame::OpenConversationQuietly(int64_t id) {
     return frame;
 }
 
+bool MainFrame::RemoveConversation(int64_t id) {
+    Conversation c;
+    if (!AppDatabase().GetConversation(id, c)) return false;
+    if (auto it = m_open.find(id); it != m_open.end()) {
+        it->second->CloseSilently();
+        m_open.erase(it);
+    }
+    if (!AppDatabase().DeleteConversation(id)) return false;
+    NotifyEvent(EventId::MessageDeleted, EventContext(), nullptr);
+    RefreshList();
+    return true;
+}
+
 void MainFrame::OnRemote(wxCommandEvent&) {
     ShowRemoteWindow(this);
 }

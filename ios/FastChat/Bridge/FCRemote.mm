@@ -177,6 +177,7 @@ void SignedOutHere() {
     bool _loaded;
     int64_t _count;          // messages on the host, counting those left out
     int64_t _turn;
+    int64_t _generation;     // the host's count of removals (ids can come back after one); -1 not known
     std::string _rev;
     bool _watching;
     int _failures;
@@ -207,6 +208,7 @@ void SignedOutHere() {
         _title = FCCpp(title);
         _rows = @[];
         _turn = -1;
+        _generation = -1;
         _closed = std::make_shared<std::atomic<bool>>(true);
         _status = "Connecting to " + _deviceNameStr;
     }
@@ -304,6 +306,7 @@ void SignedOutHere() {
     from.textLen = _streamText.size();
     from.reasoningLen = _streamReasoning.size();
     from.rev = _rev;
+    from.generation = _generation;
     json data = remote::WatchFromToJson(from);
     data["conv"] = _conv;
     auto closed = _closed;
@@ -365,6 +368,7 @@ void SignedOutHere() {
     if (auto it = r.find("messages"); it != r.end() && it->is_array()) {
         for (const auto& j : *it) incoming.push_back(remote::MessageFromJson(j));
     }
+    _generation = JsonInt(r, "generation", -1);
     if (JsonBool(r, "reset")) {
         int64_t omitted = JsonInt(r, "omitted");
         _count = omitted + static_cast<int64_t>(incoming.size());

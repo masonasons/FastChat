@@ -384,6 +384,7 @@ set(FASTCHAT_SOURCES
     src/ui/approval_dialog.cpp
     src/ui/remote_host.cpp
     src/ui/remote_window.cpp
+    src/ui/remote_dialogs.cpp
 )
 if(WIN32)
     list(APPEND FASTCHAT_SOURCES res/fastchat.rc)

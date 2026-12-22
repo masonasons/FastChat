@@ -59,8 +59,18 @@ public:
     BrynifyResult RegisterDevice(const std::string& name, const std::string& appVersion,
                                  const std::atomic<bool>* cancel = nullptr) const;
     BrynifyResult ForgetDevice(const std::string& deviceId) const;
-    // data.devices: device_id, name, platform, online, last_seen_at, this_device.
+    // data.devices: device_id, name, platform, online, last_seen_at, this_device;
+    // devices other accounts share with this one also have shared (true),
+    // owner (their account) and access ("view" or "control").
     BrynifyResult Devices() const;
+
+    // Sharing one of this account's devices with other accounts.
+    // data.shares: username, display_name, access, created_at.
+    BrynifyResult Shares(const std::string& deviceId) const;
+    // `user`: a username or email. `access`: "view" (watch only) or "control".
+    BrynifyResult Share(const std::string& deviceId, const std::string& user, const std::string& access) const;
+    BrynifyResult SetShareAccess(const std::string& deviceId, const std::string& user, const std::string& access) const;
+    BrynifyResult Unshare(const std::string& deviceId, const std::string& user) const;
 
     // What this device listens on: data.requests (each with id, action, data,
     // from_device). Waits up to `wait` seconds for something to arrive.
@@ -70,9 +80,10 @@ public:
 
     // Send `action` to one of the account's devices and wait for its answer,
     // up to `timeoutSec`: data is the answer. A device that answers with an
-    // error (ok false) gives ok false and its error.
+    // error (ok false) gives ok false and its error. `owner`: the account a
+    // device shared with this one belongs to (empty: this account's own).
     BrynifyResult Ask(const std::string& toDevice, const std::string& action, const json& data, int timeoutSec,
-                      const std::atomic<bool>* cancel = nullptr) const;
+                      const std::atomic<bool>* cancel = nullptr, const std::string& owner = {}) const;
 
 private:
     std::string m_token;

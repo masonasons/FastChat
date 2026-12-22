@@ -15,6 +15,7 @@ Windows are driven with Win32 messages only (no keystrokes or clicks). The model
 """
 
 import argparse
+import base64
 import ctypes
 import ctypes.wintypes as wt
 import hashlib
@@ -192,16 +193,18 @@ class Watcher:
         self.turn, self.text, self.reasoning, self.rev = -1, "", "", ""
         self.running, self.prompt, self.outcome, self.saw_stream = False, None, "", False
         self.status = ""
+        self.generation = -1
 
     def step(self, wait=20):
         data = {"conv": self.conv, "initial": self.initial, "count": self.count,
                 "after": self.messages[-1]["id"] if self.messages and self.count else 0,
                 "turn": self.turn, "text_len": len(self.text.encode()), "reasoning_len": len(self.reasoning.encode()),
-                "rev": self.rev, "wait": wait}
+                "rev": self.rev, "wait": wait, "generation": self.generation}
         ok, r = self.bfy.ask(self.device, "fastchat.watch", data, 30)
         if not ok:
             raise RuntimeError("watch failed: %s" % r)
         self.initial = False
+        self.generation = r.get("generation", -1)
         if r.get("reset"):
             self.messages = list(r["messages"])
             self.count = r.get("omitted", 0) + len(self.messages)
@@ -350,7 +353,11 @@ def set_text(hwnd, text):
 # src/ui/conversation_frame.cpp.
 ID_REMOTE = 6015
 ID_STOP = 6103
+ID_REGENERATE = 6107
+ID_RENAME = 6111
+ID_NEXT_EFFORT = 6169
 ID_MSG_VIEW = 6171
+ID_MSG_DELETE = 6179
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -482,6 +489,120 @@ def test_host(args, info, mock_url, work):
         check(not ok and "not on" in err.get("error", ""), "a conversation it does not have is refused")
         ok, err = me.ask("e2e-host", "fastchat.teleport", {})
         check(not ok and "does not know" in err.get("error", ""), "so is an action it does not know")
+
+        # Its providers and models
+        ok, models = me.ask("e2e-host", "fastchat.models", {})
+        check(ok and any(p["id"] == "mock" for p in models.get("providers", [])), "it lists its providers")
+        ok, pm = me.ask("e2e-host", "fastchat.models", {"provider": "mock"})
+        check(ok and any(m["id"] == "mock-model" for m in pm.get("models", [])), "and a provider's models")
+
+        # A new conversation, made from here
+        folder = os.path.join(data, "made-here")
+        ok, made = me.ask("e2e-host", "fastchat.new", {"title": "Made from afar", "type": "code", "folder": folder,
+                                                       "provider": "mock", "model": "mock-model"})
+        check(ok and made.get("conv") and os.path.isdir(folder), "a new code conversation is made there, with its folder")
+        n = Watcher(me, "e2e-host", made.get("conv", 0))
+        r = n.step()
+        check(r.get("title") == "Made from afar" and r.get("type") == "code" and r.get("folder") == folder,
+              "and is there to watch")
+        perms = [p["key"] for p in r.get("details", {}).get("permissions", [])]
+        check("auto" in perms and "ask" in perms, "with the permission modes it has")
+        ok, err = me.ask("e2e-host", "fastchat.new", {"type": "code", "folder": ""})
+        check(not ok and "folder" in err.get("error", ""), "a code conversation needs a folder")
+
+        # Changing it
+        ok, _ = me.ask("e2e-host", "fastchat.set", {"conv": made["conv"], "title": "Renamed from afar", "pinned": True,
+                                                    "system_prompt": "Be brief.", "temperature": 0.5, "max_tokens": 100,
+                                                    "web_tools": False, "permission": "auto"})
+        r = n.step(wait=1)
+        d = r.get("details", {})
+        st = d.get("settings", {})
+        check(ok and r.get("title") == "Renamed from afar" and d.get("pinned") and d.get("permission") == "auto",
+              "renamed, pinned, and its mode changed")
+        check(st.get("system_prompt") == "Be brief." and st.get("temperature") == 0.5 and st.get("max_tokens") == 100
+              and st.get("web_tools") is False, "and its own settings set")
+        ok, _ = me.ask("e2e-host", "fastchat.set", {"conv": made["conv"], "system_prompt": None, "temperature": None})
+        r = n.step(wait=1)
+        check(ok and r["details"]["settings"]["system_prompt"] is None and r["details"]["settings"]["temperature"] is None,
+              "and back to the defaults")
+        ok, err = me.ask("e2e-host", "fastchat.set", {"conv": made["conv"], "provider": "nope"})
+        check(not ok and "provider" in err.get("error", ""), "a provider it does not have is refused")
+        ok, err = me.ask("e2e-host", "fastchat.set", {"conv": made["conv"], "permission": "flying"})
+        check(not ok, "so is a mode it does not have")
+
+        # A file sent with a message, in pieces
+        text = "remote attachment line\n" * 4000
+        raw = text.encode()
+        upload = "f" * 32
+        for off in range(0, len(raw), 36 * 1024):
+            ok, _ = me.ask("e2e-host", "fastchat.upload", {"upload": upload, "name": "notes.txt", "offset": off,
+                                                           "data": base64.b64encode(raw[off:off + 36 * 1024]).decode()})
+        ok, err = me.ask("e2e-host", "fastchat.upload", {"upload": "g" * 32, "name": "x.txt", "offset": 5, "data": ""})
+        check(not ok, "a piece out of order is refused")
+        ok, sent = me.ask("e2e-host", "fastchat.send", {"conv": chat_id, "text": "what does the file say",
+                                                        "attachments": [{"upload": upload, "name": "notes.txt"}]})
+        check(ok, "a message goes with a file sent in pieces")
+        w.until(lambda s: not s.running and s.messages[-1]["role"] == "assistant", 40)
+        mine = [m for m in w.messages if m["role"] == "user"][-1]
+        check("notes.txt" in mine["content"] and "remote attachment line" in mine["content"], "and the file is in it there")
+        ok, err = me.ask("e2e-host", "fastchat.send", {"conv": chat_id, "text": "again",
+                                                       "attachments": [{"upload": upload, "name": "notes.txt"}]})
+        check(not ok, "a file is used once")
+
+        # Editing messages
+        before = w.count
+        last = w.messages[-1]
+        ok, _ = me.ask("e2e-host", "fastchat.edit", {"conv": chat_id, "op": "delete", "id": last["id"]})
+        w.step(wait=1)
+        check(ok and w.count == before - 1 and w.messages[-1]["id"] != last["id"], "a message deleted from here goes")
+        mine = [m for m in w.messages if m["role"] == "user"][-1]
+        ok, _ = me.ask("e2e-host", "fastchat.edit", {"conv": chat_id, "op": "truncate_from", "id": mine["id"]})
+        w.step(wait=1)
+        check(ok and all(m["id"] != mine["id"] for m in w.messages), "edit and resend takes it and what follows")
+        old = w.messages[-1]["content"] if w.messages else ""
+        ok, _ = me.ask("e2e-host", "fastchat.edit", {"conv": chat_id, "op": "regenerate"})
+        # (The new response can take the old one's id: the watcher must still see it is new.)
+        check(ok and w.until(lambda s: not s.running and s.messages and s.messages[-1]["role"] == "assistant"
+                             and s.messages[-1]["content"] != old, 40), "regenerating from here brings the new response over")
+        ok, err = me.ask("e2e-host", "fastchat.edit", {"conv": made["conv"], "op": "compact"})
+        check(not ok and "not enough" in err.get("error", ""), "compacting too little is refused")
+        ok, err = me.ask("e2e-host", "fastchat.edit", {"conv": chat_id, "op": "delete", "id": 999999})
+        check(not ok, "deleting a message that is not there is refused")
+        ok, _ = me.ask("e2e-host", "fastchat.edit", {"conv": chat_id, "op": "clear"})
+        w.step(wait=1)
+        check(ok and w.count == 0, "clearing it from here clears it")
+
+        ok, acct = me.ask("e2e-host", "fastchat.account", {"conv": chat_id})
+        acct = acct or {}
+        check((ok and acct.get("title") == "Account: Mock" and "text" in acct) or (not ok and "account details" in acct.get("error", "")),
+              "its provider's account details come over (or why not)")
+
+        ok, _ = me.ask("e2e-host", "fastchat.delete", {"conv": made["conv"]})
+        ok2, listed = me.ask("e2e-host", "fastchat.list", {})
+        check(ok and ok2 and all(c["id"] != made["conv"] for c in listed["conversations"]), "a conversation deleted from here goes")
+
+        # Shared with another account: to watch, then to control
+        owner = Brynify(info["url"], info["key"], token=host_token, device="e2e-host")
+        s_, d_ = owner.call("POST", "/devices/e2e-host/shares", {"username": "other", "access": "view"})
+        check(s_ == 201, "it is shared with another account")
+        them = Brynify(info["url"], info["key"])
+        them.login("other", "password-other")
+        ok, listed = them.ask("e2e-host", "fastchat.list", {})
+        check(ok and listed.get("access") == "view" and listed.get("conversations"), "who it is shared with sees its conversations")
+        tw = Watcher(them, "e2e-host", chat_id)
+        r = tw.step()
+        check(r.get("access") == "view", "and may watch them")
+        ok, err = them.ask("e2e-host", "fastchat.send", {"conv": chat_id, "text": "hello from them"})
+        check(not ok and "watch only" in err.get("error", ""), "but not write in them")
+        ok, err = them.ask("e2e-host", "fastchat.new", {"type": "chat"})
+        check(not ok, "nor make new ones")
+        owner.call("PATCH", "/devices/e2e-host/shares/other", {"access": "control"})
+        ok, _ = them.ask("e2e-host", "fastchat.send", {"conv": chat_id, "text": "hello from them"})
+        check(ok and tw.until(lambda s: not s.running and s.messages and s.messages[-1]["role"] == "assistant", 40),
+              "with full control, they can write in them")
+        owner.call("DELETE", "/devices/e2e-host/shares/other")
+        ok, _ = them.ask("e2e-host", "fastchat.list", {}, timeout=5)
+        check(not ok, "and once it is no longer shared, nothing")
     finally:
         close_fastchat(proc)
 
@@ -493,11 +614,15 @@ def test_host(args, info, mock_url, work):
 class FakeHost:
     """This script sharing one made-up conversation, as FastChat on another computer would."""
 
-    def __init__(self, info):
-        self.bfy = Brynify(info["url"], info["key"], device="py-host")
-        self.bfy.login("tess", "password-tess")
-        s, d = self.bfy.call("POST", "/devices", {"name": "Python host", "platform": "linux", "app_version": "0.1.0"})
+    def __init__(self, info, user="tess", device="py-host", name="Python host", share_with=None):
+        self.bfy = Brynify(info["url"], info["key"], device=device)
+        self.bfy.login(user, "password-" + user)
+        s, d = self.bfy.call("POST", "/devices", {"name": name, "platform": "linux", "app_version": "0.1.0"})
         assert s == 201, d
+        if share_with:
+            s, d = self.bfy.call("POST", "/devices/%s/shares" % device, {"username": share_with[0], "access": share_with[1]})
+            assert s == 201, d
+        self.sets, self.edits, self.news = [], [], []
         self.lock = threading.Condition()
         self.messages = [
             {"id": 1, "role": "user", "content": "Earlier fake question", "created": int(time.time()) - 60},
@@ -538,7 +663,14 @@ class FakeHost:
                  "model": "Fake model", "provider": "Fake provider", "provider_kind": "openrouter",
                  "status_bar": ["Fake model on Fake provider", "Context 1K", "", ""], "running": self.running,
                  "status": "Responding" if self.running else "Ready", "running_tool": "", "outcome": self.outcome,
-                 "error": "", "prompt": self.prompt, "count": len(self.messages), "messages": msgs, "more": False}
+                 "error": "", "prompt": self.prompt, "count": len(self.messages), "messages": msgs, "more": False,
+                 "details": {"effort": "", "effort_levels": ["low", "high"], "effort_default": "Medium",
+                             "permission": "", "approval": "ask", "pinned": False,
+                             "permissions": [{"key": "", "label": "&Default (Ask each time)"},
+                                             {"key": "ask", "label": "Ask each time"},
+                                             {"key": "auto", "label": "Run without asking"}],
+                             "settings": {"system_prompt": None, "default_system_prompt": "", "temperature": None,
+                                          "max_tokens": None, "web_tools": None, "default_web_tools": True}}}
             if reset:
                 r["reset"], r["omitted"] = True, 0
             if self.running:
@@ -576,6 +708,25 @@ class FakeHost:
         if action == "fastchat.stop":
             self.stops += 1
             return self.reply(req, {"stopping": True})
+        if action == "fastchat.set":
+            self.sets.append(data)
+            return self.reply(req, {"changed": True})
+        if action == "fastchat.edit":
+            self.edits.append(data)
+            with self.lock:
+                if data.get("op") == "delete":
+                    self.messages = [m for m in self.messages if m["id"] != data.get("id")]
+                    self.lock.notify_all()
+            return self.reply(req, {"done": True})
+        if action == "fastchat.models":
+            if data.get("provider"):
+                return self.reply(req, {"models": [{"id": "fake-1", "name": "Fake One"}]})
+            return self.reply(req, {"providers": [{"id": "fp", "name": "Fake provider", "kind": "openrouter",
+                                                   "default_model": "Fake One"}],
+                                    "default": "Fake One on Fake provider", "code_folder": ""})
+        if action == "fastchat.new":
+            self.news.append(data)
+            return self.reply(req, {"conv": 6, "title": data.get("title") or "New", "type": data.get("type", "chat")})
         if action == "fastchat.message":
             text = json.dumps({"id": data["id"], "role": "assistant", "content": self.full.get(data["id"], ""),
                                "name": "Fake model"})
@@ -709,6 +860,64 @@ def test_controller(args, info, mock_url, work):
               "answered there first, it closes here by itself")
         time.sleep(1)
         check(not any(a.get("prompt") == "p2" for a in host.answers), "without answering it again")
+
+        # Changing it from here
+        menu_command(cw, ID_NEXT_EFFORT)
+        check(wait_for(lambda: any(x.get("effort") == "low" for x in host.sets), 20), "the next reasoning effort is set there")
+        menu_command(cw, ID_REGENERATE)
+        check(wait_for(lambda: any(x.get("op") == "regenerate" for x in host.edits), 20), "regenerating asks there")
+        rows = list_rows(msgs)
+        row = next((i for i, r in enumerate(rows) if r.startswith("Fake model: Earlier fake answer")), -1)
+        send(msgs, LB_SETCURSEL, row)
+        menu_command(cw, ID_MSG_DELETE)
+        ask = window_titled(proc.pid, "Delete", 20, exact=True)
+        if check(ask is not None, "deleting a message asks first"):
+            click(child(ask, "Button", "&Yes"))
+        check(wait_for(lambda: any(x.get("op") == "delete" and x.get("id") == 2 for x in host.edits), 20),
+              "then deletes it there")
+        check(wait_for(lambda: not any("Earlier fake answer" in r for r in list_rows(msgs)), 20), "and it goes from the list here")
+        menu_command(cw, ID_RENAME)
+        dlg = window_titled(proc.pid, "Rename conversation", 20, exact=True)
+        if check(dlg is not None, "renaming asks for the name"):
+            set_text(child(dlg, "Edit"), "Renamed here")
+            click(child(dlg, "Button", "OK"))
+        check(wait_for(lambda: any(x.get("title") == "Renamed here" for x in host.sets), 20), "and renames it there")
+
+        # A new conversation on that computer, from Remote sessions
+        click(child(rw, "Button", "Ne&w conversation..."))
+        dlg = window_titled(proc.pid, "New conversation on Python host", 20, exact=True)
+        if check(dlg is not None, "a new conversation can be started there"):
+            set_text(child(dlg, "Edit"), "Started from here")
+            click(child(dlg, "Button", "OK"))
+        check(wait_for(lambda: any(x.get("title") == "Started from here" and x.get("type") == "chat" for x in host.news), 20),
+              "it is made there")
+        check(wait_for(lambda: len([h for h in windows_of(proc.pid) if "on Python host - FastChat" in text_of(h)]) >= 2, 20),
+              "and opens here")
+
+        # A computer another account shares with this one, to watch only
+        viewer = FakeHost(info, user="other", device="py-viewer", name="Their computer", share_with=("tess", "view"))
+        try:
+            click(child(rw, "Button", "&Refresh"))
+            check(wait_for(lambda: any(r.startswith("Their computer, other's, shared with you to watch") for r in list_rows(devices)), 30),
+                  "a computer shared with you is listed, saying whose and how far")
+            row = next(i for i, r in enumerate(list_rows(devices)) if r.startswith("Their computer"))
+            send(devices, LB_SETCURSEL, row)
+            user32.PostMessageW(user32.GetParent(devices), WM_COMMAND, (1 << 16) | user32.GetDlgCtrlID(devices), devices)
+            check(wait_for(lambda: any("Fake conversation" in r for r in list_rows(convs)), 30), "its conversations are listed")
+            click(child(rw, "Button", "&Open"))
+            vw = window_titled(proc.pid, "Fake conversation on Their computer - FastChat")
+            if check(vw is not None, "and open"):
+                vmsgs = child(vw, "ListBox", index=0)
+                check(wait_for(lambda: any("Earlier fake question" in r for r in list_rows(vmsgs)), 20), "to read")
+                set_text(child(vw, "Edit", index=0), "Should not go")
+                click(child(vw, "Button", "&Send"))
+                time.sleep(3)
+                check(not viewer.sent, "but what is written here does not go there")
+                viewer.ask("pv", "echo watched")
+                time.sleep(4)
+                check(window_titled(proc.pid, "Run command", 1, exact=True) is None, "and approvals there are not asked here")
+        finally:
+            viewer.stop_flag = True
     finally:
         host.stop_flag = True
         close_fastchat(proc)

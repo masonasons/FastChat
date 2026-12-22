@@ -118,32 +118,51 @@ to stop computer use. On macOS, use **Control+Option+Escape**.
 ## Remote sessions
 
 Reach FastChat on your other computers: see their conversations, read them as
-they stream in, write in them, stop a response, and answer approvals, plans and
-questions from wherever you are. Both computers sign in to the same
-[Brynify account](https://account.brynify.me) (Create an account there if you
-have none).
+they stream in, write in them, stop a response, answer approvals, plans and
+questions, and start and change conversations there, from wherever you are.
+Both computers sign in to the same [Brynify account](https://account.brynify.me)
+(Create an account there if you have none).
 
 1. On each computer, open **File > Remote sessions** (**Ctrl+Shift+D**) and sign
    in. Give the computer a name if you like ("Office PC").
 2. **Let my other computers see and control this computer's conversations** is on
    after signing in. Turn it off on a computer that should only reach the others.
-3. In **Your other computers**, choose one that is online; its conversations are
-   listed below (Enter moves there). Enter, or **Open**, opens one.
+3. In **Your other computers, and those shared with you**, choose one that is
+   online; its conversations are listed below (Enter moves there). Enter, or
+   **Open**, opens one. **New conversation** starts one there: a chat, code in a
+   folder on that computer, or computer use, with any of its models.
+
+In the conversations list, F2 renames, Ctrl+P pins and Delete deletes, there.
 
 A conversation from another computer opens in an ordinary conversation window,
 with the computer's name in its title, the same keys, buffers, speech and
 sounds, and the other computer's status bar. Long messages are brought over
-whole when you open them. Your message is sent there as if typed there; if the
-conversation is not open there, it opens without taking the focus.
+whole when you open them. Your message is sent there as if typed there, with any
+files you attach; if the conversation is not open there, it opens without taking
+the focus. Changing the model (Ctrl+M), reasoning effort, permission mode,
+conversation settings (its system prompt, temperature, maximum tokens and web
+tools), renaming, regenerating, compacting, editing and resending, deleting
+messages, clearing, and Account and credits all act on the computer the
+conversation is on. Only the activity window and opening its folder stay there.
 
 When a command, file change, plan or question waits for an answer, it is asked
 on both computers. The first answer counts, and the question closes on the other
-one. Model choice, settings, attachments, editing and deleting stay with the
-computer the conversation is on.
+one.
+
+### Sharing a computer with someone else
+
+**Share this computer** (in Remote sessions, on the computer to share) gives
+other Brynify accounts its conversations, each either **Watch only** (they read
+conversations as they go) or **Full control** (as you have from your other
+computers: code and computer use conversations run commands and act on that
+computer's desktop, so share full control only with people you trust). Type
+their Brynify username or email; change or stop it there at any time. The
+computer then appears in their Remote sessions, with whose it is.
 
 Conversations travel through account.brynify.me, signed in as you; only your
-own account's computers can see or control them. FastChat on a computer must be
-running, signed in, and letting the others in to be reached.
+own account's computers, and the accounts you share one with, can see or
+control them. FastChat on a computer must be running, signed in, and letting
+the others in to be reached.
 
 ## Updates
 

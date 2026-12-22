@@ -1,6 +1,7 @@
 #include "ui/remote_window.h"
 #include "ui/conversation_frame.h"
 #include "ui/main_frame.h"
+#include "ui/remote_dialogs.h"
 #include "ui/remote_host.h"
 #include "ui/ui_util.h"
 #include "core/brynify.h"
@@ -26,6 +27,8 @@ enum {
     ID_REFRESH,
     ID_SIGN_OUT,
     ID_CLOSE_WINDOW,
+    ID_NEW_REMOTE,
+    ID_SHARE,
 };
 
 class RemoteWindow;
@@ -102,6 +105,8 @@ public:
         Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { RefreshDevices(true); }, ID_REFRESH);
         Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { SignOut(); }, ID_SIGN_OUT);
         Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Close(); }, ID_CLOSE_WINDOW);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { NewConversation(); }, ID_NEW_REMOTE);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ShowShares(); }, ID_SHARE);
         Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
             if (e.GetKeyCode() == WXK_ESCAPE && !e.HasAnyModifiers()) {
                 Close();
@@ -109,6 +114,18 @@ public:
             }
             if (e.GetKeyCode() == WXK_F5 && !e.HasAnyModifiers() && AppSettings().remote.SignedIn()) {
                 RefreshDevices(true);
+                return;
+            }
+            // Enter in the lists, caught here: the window's own keyboard
+            // handling takes it before a list would see it.
+            bool enter = (e.GetKeyCode() == WXK_RETURN || e.GetKeyCode() == WXK_NUMPAD_ENTER) && !e.HasAnyModifiers();
+            if (enter && m_convs && wxWindow::FindFocus() == m_convs) {
+                OpenSelected();
+                return;
+            }
+            if (enter && m_devices && wxWindow::FindFocus() == m_devices && m_convs->GetCount() > 0) {
+                m_convs->SetFocus();
+                if (m_convs->GetSelection() < 0) m_convs->SetSelection(0);
                 return;
             }
             e.Skip();
@@ -190,7 +207,7 @@ private:
         m_hostState = new wxStaticText(m_in, wxID_ANY, "");
         s->Add(m_hostState, 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
 
-        s->Add(new wxStaticText(m_in, wxID_ANY, "Your other co&mputers:"), 0, wxLEFT | wxRIGHT, 8);
+        s->Add(new wxStaticText(m_in, wxID_ANY, "Your other co&mputers, and those shared with you:"), 0, wxLEFT | wxRIGHT, 8);
         m_devices = new wxListBox(m_in, wxID_ANY, wxDefaultPosition, wxSize(-1, 90), 0, nullptr, wxLB_SINGLE);
         s->Add(m_devices, 0, wxEXPAND | wxALL, 8);
         m_devices->Bind(wxEVT_LISTBOX, [this](wxCommandEvent&) { RefreshConversations(true); });
@@ -208,8 +225,21 @@ private:
         s->Add(m_convs, 1, wxEXPAND | wxALL, 8);
         m_convs->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) { OpenSelected(); });
         m_convs->Bind(wxEVT_KEY_DOWN, [this](wxKeyEvent& e) {
-            if (e.GetKeyCode() == WXK_RETURN || e.GetKeyCode() == WXK_NUMPAD_ENTER) {
+            int key = e.GetKeyCode();
+            if (key == WXK_RETURN || key == WXK_NUMPAD_ENTER) {
                 OpenSelected();
+                return;
+            }
+            if (IsDeleteKey(key, e.GetModifiers())) {
+                DeleteSelected();
+                return;
+            }
+            if (key == WXK_F2 && !e.HasAnyModifiers()) {
+                RenameSelected();
+                return;
+            }
+            if (key == 'P' && e.GetModifiers() == wxMOD_CONTROL) {
+                PinSelected();
                 return;
             }
             e.Skip();
@@ -217,6 +247,8 @@ private:
 
         auto* buttons = new wxBoxSizer(wxHORIZONTAL);
         buttons->Add(new wxButton(m_in, ID_OPEN, "&Open"), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_in, ID_NEW_REMOTE, "Ne&w conversation..."), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_in, ID_SHARE, "S&hare this computer..."), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_REFRESH, "&Refresh"), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_SIGN_OUT, "Sign o&ut"), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_CLOSE_WINDOW, "Clos&e"), 0);
@@ -332,7 +364,38 @@ private:
 
     std::string SelectedDevice() const {
         int i = m_devices->GetSelection();
-        return i >= 0 && i < static_cast<int>(m_deviceRows.size()) ? JsonStr(m_deviceRows[i], "device_id") : std::string();
+        if (i < 0 || i >= static_cast<int>(m_deviceRows.size())) return std::string();
+        // Another account's computer is told apart by whose it is.
+        const json& d = m_deviceRows[i];
+        return (JsonBool(d, "shared") ? JsonStr(d, "owner") + "/" : std::string()) + JsonStr(d, "device_id");
+    }
+
+    // The computer chosen, as conversations on it are reached (no conversation yet).
+    bool SelectedTarget(RemoteTarget& t) const {
+        int i = m_devices->GetSelection();
+        if (i < 0 || i >= static_cast<int>(m_deviceRows.size())) return false;
+        const json& d = m_deviceRows[i];
+        t = RemoteTarget();
+        t.deviceId = JsonStr(d, "device_id");
+        t.deviceName = JsonStr(d, "name", t.deviceId);
+        if (JsonBool(d, "shared")) {
+            t.owner = JsonStr(d, "owner");
+            t.access = JsonStr(d, "access", "view") == "control" ? "control" : "view";
+        }
+        return !t.deviceId.empty();
+    }
+
+    // The conversation chosen on it.
+    const json* SelectedConversation() const {
+        int i = m_convs->GetSelection();
+        return i >= 0 && i < static_cast<int>(m_convRows.size()) ? &m_convRows[i] : nullptr;
+    }
+
+    // Says so when the computer chosen is shared with this account to watch only.
+    bool WatchOnly(const RemoteTarget& t) {
+        if (t.access != "view") return false;
+        ShowError(this, U(t.deviceName) + " is shared with you to watch only.", "Remote sessions");
+        return true;
     }
 
     void RefreshDevices(bool andConversations) {
@@ -361,7 +424,7 @@ private:
                 std::vector<json> rows;
                 if (auto it = r.data.find("devices"); it != r.data.end() && it->is_array()) {
                     for (const auto& d : *it) {
-                        if (JsonStr(d, "device_id") == thisDevice) continue;
+                        if (!JsonBool(d, "shared") && JsonStr(d, "device_id") == thisDevice) continue;
                         rows.push_back(d);
                     }
                 }
@@ -373,6 +436,11 @@ private:
                 for (size_t i = 0; i < rows.size(); i++) {
                     const json& d = rows[i];
                     std::string line = JsonStr(d, "name", JsonStr(d, "device_id"));
+                    if (JsonBool(d, "shared")) {
+                        std::string who = JsonStr(d, "owner_display_name", JsonStr(d, "owner"));
+                        line += ", " + who + "'s, " +
+                                (JsonStr(d, "access") == "control" ? std::string("shared with you") : std::string("shared with you to watch"));
+                    }
                     if (std::string p = PlatformName(JsonStr(d, "platform")); !p.empty()) line += ", " + p;
                     if (JsonBool(d, "online")) {
                         line += ", online";
@@ -381,7 +449,8 @@ private:
                         line += ", offline" + (seen ? ", last seen " + FormatAgo(seen, NowSeconds()) : std::string());
                     }
                     lines.push_back(line);
-                    if (JsonStr(d, "device_id") == selected) select = static_cast<int>(i);
+                    std::string key = (JsonBool(d, "shared") ? JsonStr(d, "owner") + "/" : std::string()) + JsonStr(d, "device_id");
+                    if (key == selected) select = static_cast<int>(i);
                 }
                 if (lines.empty()) lines.push_back("None yet. Sign in to FastChat with this account on your other computers.");
                 m_deviceRows = rows;
@@ -416,9 +485,10 @@ private:
         if (m_loadingConvs && !fresh) return;
         m_loadingConvs = true;
         int generation = ++m_convGeneration;
-        BrynifyClient client = MakeRemoteClient();
+        RemoteTarget target;
+        SelectedTarget(target);
         RunInBackground<BrynifyResult>(
-            this, [client, device]() { return client.Ask(device, remote::kList, json::object(), 20); },
+            this, [target]() { return AskRemote(target, remote::kList, json::object(), 20); },
             [this, device, name, generation](BrynifyResult r) {
                 if (generation != m_convGeneration) return;  // a newer request is under way
                 m_loadingConvs = false;
@@ -474,12 +544,15 @@ private:
         if (i < 0 || i >= static_cast<int>(m_convRows.size()) || d < 0 || d >= static_cast<int>(m_deviceRows.size())) return;
         const json& c = m_convRows[i];
         RemoteTarget t;
-        t.deviceId = JsonStr(m_deviceRows[d], "device_id");
-        t.deviceName = JsonStr(m_deviceRows[d], "name", t.deviceId);
+        if (!SelectedTarget(t)) return;
         t.conversationId = JsonInt(c, "id");
         t.title = JsonStr(c, "title");
         t.type = ConversationTypeFromKey(JsonStr(c, "type", "chat"));
-        std::string key = t.deviceId + "/" + std::to_string(t.conversationId);
+        OpenTarget(t);
+    }
+
+    void OpenTarget(const RemoteTarget& t) {
+        std::string key = t.owner + "/" + t.deviceId + "/" + std::to_string(t.conversationId);
         if (auto it = g_remoteFrames.find(key); it != g_remoteFrames.end() && it->second) {
             it->second->Iconize(false);
             it->second->Raise();
@@ -491,6 +564,83 @@ private:
         frame->Show();
         frame->Raise();
     }
+
+    // ---- Changing what is on the other computer ----
+
+    void NewConversation() {
+        RemoteTarget device;
+        if (!SelectedTarget(device)) {
+            ShowError(this, "Choose a computer first.", "New conversation");
+            return;
+        }
+        if (WatchOnly(device)) return;
+        AskRemoteNewConversation(this, device, [this, device](json choice) {
+            if (choice.is_null()) return;
+            SetStatusText("Making the conversation on " + U(device.deviceName) + "...");
+            RunInBackground<BrynifyResult>(
+                this, [device, choice]() { return AskRemote(device, remote::kNew, choice); },
+                [this, device](BrynifyResult r) {
+                    if (!r.ok) {
+                        SetStatusText("Not made");
+                        ShowError(this, "The conversation was not made: " + U(r.error), "New conversation");
+                        return;
+                    }
+                    RemoteTarget t = device;
+                    t.conversationId = JsonInt(r.data, "conv");
+                    t.title = JsonStr(r.data, "title");
+                    t.type = ConversationTypeFromKey(JsonStr(r.data, "type", "chat"));
+                    RefreshConversations(false);
+                    OpenTarget(t);
+                });
+        });
+    }
+
+    // Ask the computer chosen to do `action` to the conversation chosen, then refresh the list.
+    void ChangeSelected(const std::string& action, json data, const wxString& done) {
+        RemoteTarget device;
+        const json* c = SelectedConversation();
+        if (!c || !SelectedTarget(device) || WatchOnly(device)) return;
+        data["conv"] = JsonInt(*c, "id");
+        RunInBackground<BrynifyResult>(
+            this, [device, action, data]() { return AskRemote(device, action, data); },
+            [this, done](BrynifyResult r) {
+                if (!r.ok) {
+                    ShowError(this, U(r.error), "Remote sessions");
+                    return;
+                }
+                SetStatusText(done);
+                AppSpeech().Announce(S(done));
+                RefreshConversations(false);
+            });
+    }
+
+    void DeleteSelected() {
+        RemoteTarget device;
+        const json* c = SelectedConversation();
+        if (!c || !SelectedTarget(device) || WatchOnly(device)) return;
+        std::string title = JsonStr(*c, "title", "this conversation");
+        if (title.empty()) title = "this conversation";
+        if (!AskYesNo(this, "Delete " + U(title) + " and all its messages on " + U(device.deviceName) + "?", "Delete conversation")) return;
+        ChangeSelected(remote::kDelete, json::object(), "Deleted");
+    }
+
+    void RenameSelected() {
+        RemoteTarget device;
+        const json* c = SelectedConversation();
+        if (!c || !SelectedTarget(device) || WatchOnly(device)) return;
+        wxTextEntryDialog dlg(this, "Name:", "Rename conversation", U(JsonStr(*c, "title")));
+        if (dlg.ShowModal() != wxID_OK) return;
+        ChangeSelected(remote::kSet, {{"title", Trim(S(dlg.GetValue()))}}, "Renamed");
+    }
+
+    void PinSelected() {
+        const json* c = SelectedConversation();
+        if (!c) return;
+        bool pin = !JsonBool(*c, "pinned");
+        ChangeSelected(remote::kSet, {{"pinned", pin}}, pin ? "Pinned" : "Unpinned");
+    }
+
+    void ShowShares();
 
 public:
     static void CloseRemoteConversations() {
@@ -520,6 +670,155 @@ private:
     bool m_loadingConvs = false;
     int m_convGeneration = 0;
 };
+
+// Who else this computer is shared with, and how far: add, change, remove.
+class SharesDialog : public wxDialog {
+public:
+    explicit SharesDialog(wxWindow* parent)
+        : wxDialog(parent, wxID_ANY, "Share " + U(RemoteDeviceName()), wxDefaultPosition, wxDefaultSize,
+                   wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) {
+        auto* s = new wxBoxSizer(wxVERTICAL);
+        auto* intro = new wxStaticText(this, wxID_ANY,
+                                       "Other Brynify accounts can reach this computer's conversations from their own FastChat. "
+                                       "Watch only: they can read conversations as they go. Full control: they can also write in "
+                                       "them, answer approvals, start new ones and change them, as you can from your other computers.");
+        intro->Wrap(520);
+        s->Add(intro, 0, wxALL, 8);
+        s->Add(new wxStaticText(this, wxID_ANY, "&Shared with:"), 0, wxLEFT | wxRIGHT, 8);
+        m_list = new wxListBox(this, wxID_ANY, wxDefaultPosition, wxSize(-1, 120), 0, nullptr, wxLB_SINGLE);
+        s->Add(m_list, 1, wxEXPAND | wxALL, 8);
+        m_user = new wxTextCtrl(this, wxID_ANY);
+        s->Add(LabeledRow(this, "Their &username or email:", m_user), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
+        wxString levels[] = {"Watch only", "Full control"};
+        m_access = new wxChoice(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, 2, levels);
+        m_access->SetSelection(0);
+        s->Add(LabeledRow(this, "&They can:", m_access, 0), 0, wxLEFT | wxRIGHT | wxBOTTOM, 8);
+        auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+        auto* add = new wxButton(this, wxID_ANY, "Sh&are");
+        auto* change = new wxButton(this, wxID_ANY, "&Give the one chosen this access");
+        auto* remove = new wxButton(this, wxID_ANY, "Stop sharing with the one &chosen");
+        buttons->Add(add, 0, wxRIGHT, 6);
+        buttons->Add(change, 0, wxRIGHT, 6);
+        buttons->Add(remove, 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(this, wxID_CANCEL, "Clos&e"), 0);
+        s->Add(buttons, 0, wxALL, 8);
+        SetSizerAndFit(s);
+        CentreOnParent();
+        SetEscapeId(wxID_CANCEL);
+        add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            std::string user = Trim(S(m_user->GetValue()));
+            if (user.empty()) {
+                ShowError(this, "Type their Brynify username or email.", "Share");
+                m_user->SetFocus();
+                return;
+            }
+            Run([user, access = Access()](const BrynifyClient& c, const std::string& d) { return c.Share(d, user, access); },
+                "Shared with " + user);
+            m_user->Clear();
+        });
+        change->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            std::string user = Chosen();
+            if (user.empty()) return;
+            Run([user, access = Access()](const BrynifyClient& c, const std::string& d) { return c.SetShareAccess(d, user, access); },
+                "Changed");
+        });
+        remove->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+            std::string user = Chosen();
+            if (user.empty()) return;
+            if (!AskYesNo(this, "Stop sharing this computer with " + U(user) + "?", "Stop sharing")) return;
+            Run([user](const BrynifyClient& c, const std::string& d) { return c.Unshare(d, user); }, "No longer shared with " + user);
+        });
+        m_list->Bind(wxEVT_KEY_DOWN, [remove](wxKeyEvent& e) {
+            if (IsDeleteKey(e.GetKeyCode(), e.GetModifiers())) {
+                wxCommandEvent click(wxEVT_BUTTON, remove->GetId());
+                click.SetEventObject(remove);
+                remove->ProcessWindowEvent(click);
+                return;
+            }
+            e.Skip();
+        });
+        m_user->SetFocus();
+        Load();
+    }
+
+private:
+    std::string Access() const { return m_access->GetSelection() == 1 ? "control" : "view"; }
+
+    std::string Chosen() {
+        int i = m_list->GetSelection();
+        if (i < 0 || i >= static_cast<int>(m_shares.size())) {
+            ShowError(this, "Choose someone in the list first.", "Share");
+            m_list->SetFocus();
+            return std::string();
+        }
+        return JsonStr(m_shares[i], "username");
+    }
+
+    void Load() {
+        BrynifyClient client = MakeRemoteClient();
+        std::string device = AppSettings().remote.deviceId;
+        RunInBackground<BrynifyResult>(
+            this, [client, device]() { return client.Shares(device); },
+            [this](BrynifyResult r) { Fill(r); });
+    }
+
+    void Fill(const BrynifyResult& r) {
+        if (!r.ok) {
+            m_list->Clear();
+            m_list->Append(U("Could not list them: " + r.error));
+            m_shares.clear();
+            return;
+        }
+        m_shares.clear();
+        wxArrayString rows;
+        if (auto it = r.data.find("shares"); it != r.data.end() && it->is_array()) {
+            for (const auto& sh : *it) {
+                m_shares.push_back(sh);
+                std::string name = JsonStr(sh, "display_name");
+                std::string user = JsonStr(sh, "username");
+                rows.Add(U((name.empty() || name == user ? user : name + " (" + user + ")") + ", " +
+                           (JsonStr(sh, "access") == "control" ? "full control" : "watch only")));
+            }
+        }
+        if (rows.empty()) rows.Add("Nobody else yet.");
+        int keep = m_list->GetSelection();
+        m_list->Set(rows);
+        if (!m_shares.empty()) m_list->SetSelection(std::clamp(keep, 0, static_cast<int>(m_shares.size()) - 1));
+    }
+
+    void Run(std::function<BrynifyResult(const BrynifyClient&, const std::string&)> what, const std::string& done) {
+        BrynifyClient client = MakeRemoteClient();
+        std::string device = AppSettings().remote.deviceId;
+        RunInBackground<BrynifyResult>(
+            this, [client, device, what]() { return what(client, device); },
+            [this, done](BrynifyResult r) {
+                if (!r.ok) {
+                    ShowError(this, U(r.error), "Share");
+                    return;
+                }
+                AppSpeech().Announce(done);
+                Load();
+            });
+    }
+
+    wxListBox* m_list;
+    wxTextCtrl* m_user;
+    wxChoice* m_access;
+    std::vector<json> m_shares;
+};
+
+void RemoteWindow::ShowShares() {
+    const RemoteSettings& r = AppSettings().remote;
+    if (!r.host) {
+        ShowError(this,
+                  "Turn on \"Let my other computers see and control this computer's conversations\" first: the accounts you "
+                  "share it with reach it the same way.",
+                  "Share");
+        return;
+    }
+    SharesDialog dlg(this);
+    dlg.ShowModal();
+}
 
 }  // namespace
 

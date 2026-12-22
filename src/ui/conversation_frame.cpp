@@ -1,6 +1,7 @@
 #include "ui/conversation_frame.h"
 #include "ui/dialogs.h"
 #include "ui/main_frame.h"
+#include "ui/remote_dialogs.h"
 #include "ui/remote_host.h"
 #include "ui/ui_util.h"
 #include "core/database.h"
@@ -196,8 +197,8 @@ ConversationFrame::ConversationFrame(MainFrame* main, const RemoteTarget& target
     m_conv.id = target.conversationId;
     m_conv.title = target.title;
     m_conv.type = target.type;
+    m_remoteAccess = target.access.empty() ? std::string("owner") : target.access;
     BuildWindow();
-    m_attach->Hide();  // files stay on this computer
     UpdateTitle();
     m_statusText = "Connecting to " + target.deviceName;
     UpdateStatusBar();
@@ -709,15 +710,20 @@ bool ConversationFrame::ResolveModel(ProviderConfig& provider, std::string& mode
         if (model.empty()) error = "Connecting to " + m_target.deviceName;
         return !model.empty();
     }
+    return ResolveModelFor(m_conv, provider, model, error);
+}
+
+bool ConversationFrame::ResolveModelFor(const Conversation& c, ProviderConfig& provider, std::string& model,
+                                        std::string& error) {
     const Settings& s = AppSettings();
     const ProviderConfig* p = nullptr;
-    if (!m_conv.settings.providerId.empty()) {
-        p = s.FindProvider(m_conv.settings.providerId);
+    if (!c.settings.providerId.empty()) {
+        p = s.FindProvider(c.settings.providerId);
         if (!p) {
             error = "Its provider was removed; choose a model (Ctrl+M)";
             return false;
         }
-        model = m_conv.settings.model;
+        model = c.settings.model;
     } else {
         p = s.DefaultProvider();
         if (!p) {
@@ -750,22 +756,62 @@ void ConversationFrame::Send() {
     std::string text = Trim(S(m_input->GetValue()));
     if (text.empty() && m_attachments.empty()) return;
     if (m_remote) {
-        // To the other computer, which sends it as if typed there.
+        if (WatchOnly()) return;
+        // To the other computer, which sends it as if typed there; attached
+        // files go first, a piece at a time.
         std::string message = S(m_input->GetValue());
-        m_input->Clear();
-        NotifyEvent(EventId::MessageSent, MakeContext(), &m_conv.settings);
-        SetStatus("Sending to " + U(m_target.deviceName));
-        RemoteAsk(remote::kSend, {{"conv", m_conv.id}, {"text", message}}, [this, message](BrynifyResult r) {
-            if (r.ok) {
-                SetStatus(JsonBool(r.data, "queued") ? "Queued on " + U(m_target.deviceName) + ": it goes to the model at its next step"
-                                                     : "Sent to " + U(m_target.deviceName));
+        std::vector<Attachment> files = m_attachments;
+        for (const auto& a : files) {
+            if (a.data.size() > remote::kMaxUpload) {
+                ShowError(this, U(a.name) + " is too large to send to another computer (" +
+                                    U(FormatBytes(remote::kMaxUpload)) + " at most).");
                 return;
             }
-            // Not sent: back in the box, to try again.
-            if (m_input->IsEmpty()) m_input->SetValue(U(message));
-            SetStatus("Not sent: " + U(r.error));
-            ShowError(this, "The message did not reach " + U(m_target.deviceName) + ": " + U(r.error));
-        });
+        }
+        m_input->Clear();
+        m_attachments.clear();
+        UpdateAttachments();
+        NotifyEvent(EventId::MessageSent, MakeContext(), &m_conv.settings);
+        SetStatus(files.empty() ? "Sending to " + U(m_target.deviceName)
+                                : wxString::Format("Sending %d file%s to ", static_cast<int>(files.size()), files.size() == 1 ? "" : "s") +
+                                      U(m_target.deviceName));
+        RemoteTarget target = m_target;
+        int64_t conv = m_conv.id;
+        RunInBackground<BrynifyResult>(
+            this,
+            [target, conv, message, files]() {
+                json sent = json::array();
+                for (const auto& a : files) {
+                    std::string upload = NewId();
+                    size_t offset = 0;
+                    do {
+                        std::string piece = a.data.substr(offset, remote::kUploadPiece);
+                        BrynifyResult r = AskRemote(target, remote::kUpload,
+                                                    {{"upload", upload}, {"name", a.name}, {"offset", offset}, {"data", Base64Encode(piece)}});
+                        if (!r.ok) return r;
+                        offset += piece.size();
+                    } while (offset < a.data.size());
+                    sent.push_back({{"upload", upload}, {"name", a.name}});
+                }
+                json data = {{"conv", conv}, {"text", message}};
+                if (!sent.empty()) data["attachments"] = sent;
+                return AskRemote(target, remote::kSend, data);
+            },
+            [this, message, files](BrynifyResult r) {
+                if (r.ok) {
+                    SetStatus(JsonBool(r.data, "queued") ? "Queued on " + U(m_target.deviceName) + ": it goes to the model at its next step"
+                                                         : "Sent to " + U(m_target.deviceName));
+                    return;
+                }
+                // Not sent: back in the box, to try again.
+                if (m_input->IsEmpty()) m_input->SetValue(U(message));
+                if (m_attachments.empty()) {
+                    m_attachments = files;
+                    UpdateAttachments();
+                }
+                SetStatus("Not sent: " + U(r.error));
+                ShowError(this, "The message did not reach " + U(m_target.deviceName) + ": " + U(r.error));
+            });
         return;
     }
     if (SendText(S(m_input->GetValue()), m_attachments)) {
@@ -814,7 +860,6 @@ bool ConversationFrame::SendText(const std::string& text, std::vector<Attachment
 }
 
 void ConversationFrame::ChooseAttachments() {
-    if (RemoteRefuses()) return;
     wxFileDialog dlg(this, "Attach files", "", "",
                      "All files|*.*|Images, PDFs and text files|*.png;*.jpg;*.jpeg;*.gif;*.webp;*.pdf;*.txt;*.md;*.csv;*.json;*.xml;*.log;"
                      "*.py;*.c;*.cpp;*.h;*.js;*.ts;*.html;*.css",
@@ -831,7 +876,6 @@ std::string ConversationFrame::AttachmentFolder() const {
 }
 
 void ConversationFrame::AttachPaths(const wxArrayString& paths) {
-    if (RemoteRefuses()) return;
     wxString problems;
     for (const auto& path : paths) {
         Attachment a;
@@ -861,7 +905,6 @@ void ConversationFrame::AddAttachment(const Attachment& a) {
 
 // The clipboard's image, or files copied in a file manager.
 bool ConversationFrame::PasteAttachments() {
-    if (m_remote) return false;  // text pastes as text
     wxClipboardLocker lock;
     if (!lock) return false;
     if (wxTheClipboard->IsSupported(wxDF_FILENAME)) {
@@ -919,7 +962,10 @@ void ConversationFrame::UpdateAttachments() {
 }
 
 void ConversationFrame::Compact() {
-    if (RemoteRefuses()) return;
+    if (m_remote) {
+        RemoteEditOp("compact", 0, "Compacting the conversation", nullptr);
+        return;
+    }
     if (m_running) {
         SetStatus("Wait for the response to finish, or stop it, before compacting");
         return;
@@ -1701,7 +1747,18 @@ void ConversationFrame::OnCommand(wxCommandEvent& e) {
             if (!m_conv.folder.empty()) OpenWithSystem(m_conv.folder);
             break;
         case ID_ACCOUNT: {
-            if (RemoteRefuses()) break;
+            if (m_remote) {
+                SetStatus("Asking " + U(m_target.deviceName) + " for the account details");
+                RemoteAsk(remote::kAccount, {{"conv", m_conv.id}}, [this](BrynifyResult r) {
+                    if (!r.ok) {
+                        SetStatus("No account details: " + U(r.error));
+                        return;
+                    }
+                    SetStatus("Ready");
+                    ShowTextDialog(this, U(JsonStr(r.data, "title", "Account")), U(JsonStr(r.data, "text")));
+                });
+                break;
+            }
             ProviderConfig provider;
             std::string model, error;
             if (ResolveModel(provider, model, error)) {
@@ -1781,28 +1838,7 @@ void ConversationFrame::OnCharHook(wxKeyEvent& e) {
 
 void ConversationFrame::ShowActions() {
     wxMenu menu;
-    if (m_remote) {
-        // What can be done from here to a conversation on another computer.
-        if (m_running) menu.Append(ID_STOP, "S&top responding	Escape");
-        auto* show = new wxMenu();
-        for (int i = 0; i < BUF_COUNT; i++) {
-            show->AppendRadioItem(ID_BUFFER_FIRST + i, kBuffers[i].name);
-            if (i == m_buffer) show->Check(ID_BUFFER_FIRST + i, true);
-        }
-        menu.AppendSubMenu(show, "S&how (Left and Right in the messages)");
-        menu.AppendSeparator();
-        menu.Append(ID_SPEAK_LAST, "S&peak the last response	Ctrl+Shift+R");
-        menu.Append(ID_STOP_SPEECH, "Stop spea&king	Ctrl+Shift+S");
-        menu.Append(ID_COPY_LAST, "&Copy the last response	Ctrl+Shift+C");
-        menu.AppendSeparator();
-        menu.Append(ID_INFO, "Conversation &information	Ctrl+I");
-        menu.Append(ID_EXPORT, "&Export...	Ctrl+E");
-        menu.AppendSeparator();
-        menu.Append(ID_GLOBAL_SETTINGS, "FastChat setti&ngs...	Ctrl+,");
-        menu.Append(ID_CLOSE, "Cl&ose	Ctrl+W");
-        PopupMenu(&menu, m_actions->GetPosition() + wxPoint(0, m_actions->GetSize().y));
-        return;
-    }
+
     if (m_running) menu.Append(ID_STOP, "S&top responding\tEscape");
     menu.Append(ID_CHANGE_MODEL, "Change &model...\tCtrl+M");
     // Reasoning effort, for models that have it.
@@ -1810,7 +1846,8 @@ void ConversationFrame::ShowActions() {
     if (!levels.empty()) {
         auto* effort = new wxMenu();
         const std::string& current = m_conv.settings.reasoningEffort;
-        effort->AppendRadioItem(ID_EFFORT_FIRST, "&Default (" + EffortName(AppSettings().general.reasoningEffort) + ")");
+        wxString defaultName = m_remote ? U(m_remoteEffortDefault) : EffortName(AppSettings().general.reasoningEffort);
+        effort->AppendRadioItem(ID_EFFORT_FIRST, "&Default (" + defaultName + ")");
         for (size_t i = 0; i < levels.size() && ID_EFFORT_FIRST + 1 + static_cast<int>(i) <= ID_EFFORT_LAST; i++) {
             effort->AppendRadioItem(ID_EFFORT_FIRST + 1 + static_cast<int>(i), EffortName(levels[i]));
             if (levels[i] == current) effort->Check(ID_EFFORT_FIRST + 1 + static_cast<int>(i), true);
@@ -1835,7 +1872,7 @@ void ConversationFrame::ShowActions() {
     menu.Append(ID_CHAT_SETTINGS, "Conversation &settings...\tCtrl+Shift+,");
     menu.Append(ID_REGENERATE, "&Regenerate the last response\tCtrl+R");
     menu.Append(ID_COMPACT, "Com&pact the conversation\tCtrl+K");
-    menu.Append(ID_ACTIVITY, "Running &tools and agents...\tCtrl+T");
+    if (!m_remote) menu.Append(ID_ACTIVITY, "Running &tools and agents...\tCtrl+T");
     menu.Append(ID_ATTACH, "Attac&h files...\tCtrl+Shift+F");
     auto* show = new wxMenu();
     for (int i = 0; i < BUF_COUNT; i++) {
@@ -1852,7 +1889,7 @@ void ConversationFrame::ShowActions() {
     menu.Append(ID_INFO, "Conversation &information\tCtrl+I");
     menu.Append(ID_ACCOUNT, "&Account and credits...\tCtrl+Shift+A");
     menu.Append(ID_EXPORT, "&Export...\tCtrl+E");
-    if (!m_conv.folder.empty()) menu.Append(ID_OPEN_FOLDER, "Open &folder");
+    if (!m_conv.folder.empty() && !m_remote) menu.Append(ID_OPEN_FOLDER, "Open &folder");
     menu.Append(ID_CLEAR, "C&lear all messages...");
     menu.AppendSeparator();
     menu.Append(ID_GLOBAL_SETTINGS, "FastChat setti&ngs...\tCtrl+,");
@@ -1874,10 +1911,6 @@ void ConversationFrame::ShowMessageMenu() {
         menu.Append(ID_MSG_THINKING, "Show &thinking");
     }
     menu.Append(ID_MSG_DETAILS, "D&etails");
-    if (m_remote) {
-        m_list->PopupMenu(&menu, wxPoint(10, 10));
-        return;
-    }
     if (m.role == Role::User) menu.Append(ID_MSG_EDIT, "&Edit and resend");
     if (m.role == Role::Assistant) menu.Append(ID_MSG_REGENERATE, "&Regenerate from here");
     menu.AppendSeparator();
@@ -2012,8 +2045,7 @@ void ConversationFrame::SpeakMessage(int index) {
     SpeakOnRequest(m.role == Role::Tool ? m.reasoning + ". " + m.content : m.content, &m_conv.settings);
 }
 
-void ConversationFrame::DeleteMessage(int index, bool andAfter) {
-    if (RemoteRefuses()) return;
+void ConversationFrame::DeleteMessage(int index, bool andAfter, bool confirm) {
     if (m_running) {
         SetStatus("Stop the response before deleting messages");
         wxBell();
@@ -2030,13 +2062,20 @@ void ConversationFrame::DeleteMessage(int index, bool andAfter) {
     }
     if (andAfter) last = static_cast<int>(m_messages.size()) - 1;
     int count = last - first + 1;
-    if (AppSettings().general.confirmDeletes) {
+    if (confirm && AppSettings().general.confirmDeletes) {
         wxString question = count == 1 ? wxString("Delete this message?")
                                        : wxString::Format("Delete these %d messages?", count);
         if (!AskYesNo(this, question, "Delete")) return;
     }
+    if (m_remote) {
+        // It goes there; the list here follows.
+        RemoteEditOp(andAfter ? "delete_after" : "delete", m_messages[index].id,
+                     count == 1 ? wxString("Deleting the message") : wxString::Format("Deleting %d messages", count), nullptr);
+        return;
+    }
     for (int i = first; i <= last; i++) AppDatabase().DeleteMessage(m_messages[i].id);
     m_messages.erase(m_messages.begin() + first, m_messages.begin() + last + 1);
+    m_messagesGeneration++;  // watchers on other computers start over
     FillList(std::min(first, static_cast<int>(m_messages.size()) - 1));
     NotifyEvent(EventId::MessageDeleted, MakeContext(), &m_conv.settings);
     UpdateStatusBar();
@@ -2044,15 +2083,25 @@ void ConversationFrame::DeleteMessage(int index, bool andAfter) {
 }
 
 void ConversationFrame::EditMessage(int index) {
-    if (RemoteRefuses()) return;
     if (m_running) return;
     const Message m = m_messages[index];
     if (index + 1 < static_cast<int>(m_messages.size()) && AppSettings().general.confirmDeletes &&
         !AskYesNo(this, "Editing this message removes it and everything after it. Continue?", "Edit and resend")) {
         return;
     }
+    if (m_remote) {
+        // Removed there; its text comes back here to edit (attached files stay there).
+        std::string text = m.content;
+        RemoteEditOp("truncate_from", m.id, "Taking the message back", [this, text]() {
+            m_input->SetValue(U(text));
+            m_input->SetInsertionPointEnd();
+            m_input->SetFocus();
+        });
+        return;
+    }
     for (size_t i = index; i < m_messages.size(); i++) AppDatabase().DeleteMessage(m_messages[i].id);
     m_messages.erase(m_messages.begin() + index, m_messages.end());
+    m_messagesGeneration++;  // watchers on other computers start over
     FillList(static_cast<int>(m_messages.size()) - 1);
     m_input->SetValue(U(m.content));
     // Its images and PDFs come back as attachments.
@@ -2071,8 +2120,11 @@ void ConversationFrame::EditMessage(int index) {
 }
 
 void ConversationFrame::RegenerateFrom(int index) {
-    if (RemoteRefuses()) return;
     if (m_running) return;
+    if (m_remote) {
+        RemoteEditOp("regenerate_from", m_messages[index].id, "Asking for a new response", nullptr);
+        return;
+    }
     // Back to the message that asked for this response.
     while (index > 0 && m_messages[index].role != Role::Assistant) index--;
     int start = index;
@@ -2080,6 +2132,7 @@ void ConversationFrame::RegenerateFrom(int index) {
     if (start <= 0) start = index;
     for (size_t i = start; i < m_messages.size(); i++) AppDatabase().DeleteMessage(m_messages[i].id);
     m_messages.erase(m_messages.begin() + start, m_messages.end());
+    m_messagesGeneration++;  // watchers on other computers start over
     FillList(static_cast<int>(m_messages.size()) - 1);
     if (m_messages.empty() || m_messages.back().role != Role::User) {
         SetStatus("There is no message to respond to");
@@ -2089,7 +2142,10 @@ void ConversationFrame::RegenerateFrom(int index) {
 }
 
 void ConversationFrame::Regenerate() {
-    if (RemoteRefuses()) return;
+    if (m_remote) {
+        RemoteEditOp("regenerate", 0, "Asking for a new response", nullptr);
+        return;
+    }
     for (int i = static_cast<int>(m_messages.size()) - 1; i >= 0; i--) {
         if (m_messages[i].role == Role::User) {
             if (i + 1 < static_cast<int>(m_messages.size())) {
@@ -2108,36 +2164,46 @@ void ConversationFrame::Regenerate() {
 // ---------------------------------------------------------------------------
 
 bool ConversationFrame::UsesClaudeCode() const {
+    if (m_remote) return m_conv.type == ConversationType::Code && m_remoteProviderKind == "claude_code";
+    return UsesClaudeCodeFor(m_conv);
+}
+
+bool ConversationFrame::UsesClaudeCodeFor(const Conversation& c) {
     ProviderConfig provider;
     std::string model, error;
-    return m_conv.type == ConversationType::Code && ResolveModel(provider, model, error) && provider.kind == "claude_code";
+    return c.type == ConversationType::Code && ResolveModelFor(c, provider, model, error) && provider.kind == "claude_code";
 }
 
 std::vector<std::string> ConversationFrame::EffortLevels() const {
+    return m_remote ? m_remoteEffortLevels : EffortLevelsOf(m_conv);
+}
+
+std::vector<std::string> ConversationFrame::EffortLevelsOf(const Conversation& c) {
     ProviderConfig provider;
     std::string model, error;
-    if (!ResolveModel(provider, model, error)) return {};
+    if (!ResolveModelFor(c, provider, model, error)) return {};
     ModelInfo info;
     bool known = AppProviderCache().FindModel(provider.id, model, info);
     std::vector<std::string> levels = EffortLevelsFor(provider.kind, model, known ? &info : nullptr);
     // The conversation's own, even where it would not be offered now (another model).
-    const std::string& own = m_conv.settings.reasoningEffort;
+    const std::string& own = c.settings.reasoningEffort;
     if (!levels.empty() && !own.empty() && std::find(levels.begin(), levels.end(), own) == levels.end()) levels.push_back(own);
     return levels;
 }
 
 void ConversationFrame::SetEffort(const std::string& key) {
-    if (RemoteRefuses()) return;
+    if (m_remote && WatchOnly()) return;
     m_conv.settings.reasoningEffort = key;
     SaveConversation();
-    wxString name = key.empty() ? "default (" + EffortName(AppSettings().general.reasoningEffort) + ")" : EffortName(key);
+    wxString defaultName = m_remote ? U(m_remoteEffortDefault) : EffortName(AppSettings().general.reasoningEffort);
+    wxString name = key.empty() ? "default (" + defaultName + ")" : EffortName(key);
+    if (m_remote) RemoteChange({{"effort", key}});
     wxString said = "Reasoning effort " + name + (m_running ? ", from the next message" : "");
     SetStatus(said);
     AppSpeech().Announce(S(said));
 }
 
 void ConversationFrame::NextEffort() {
-    if (RemoteRefuses()) return;
     std::vector<std::string> levels = EffortLevels();
     if (levels.empty()) {
         SetStatus("This model has no reasoning effort to set");
@@ -2153,13 +2219,28 @@ void ConversationFrame::NextEffort() {
 }
 
 std::string ConversationFrame::EffectiveApproval() const {
+    return m_remote ? m_remoteApproval : EffectiveApprovalOf(m_conv);
+}
+
+std::string ConversationFrame::EffectiveApprovalOf(const Conversation& c) {
     const GeneralSettings& g = AppSettings().general;
-    if (!m_conv.settings.commandApproval.empty()) return m_conv.settings.commandApproval;
-    return m_conv.type == ConversationType::Computer ? g.computerApproval : g.commandApproval;
+    if (!c.settings.commandApproval.empty()) return c.settings.commandApproval;
+    return c.type == ConversationType::Computer ? g.computerApproval : g.commandApproval;
 }
 
 wxString ConversationFrame::PermissionName(const std::string& key) const {
-    if (UsesClaudeCode()) {
+    if (m_remote) {
+        // As the other computer names them.
+        for (const auto& [k, label] : m_remotePermissionChoices) {
+            if (k == key) return wxControl::RemoveMnemonics(label);
+        }
+        return U(key);
+    }
+    return PermissionNameOf(m_conv, key);
+}
+
+wxString ConversationFrame::PermissionNameOf(const Conversation& c, const std::string& key) {
+    if (UsesClaudeCodeFor(c)) {
         if (key == "default") return "Ask before edits and commands";
         if (key == "acceptEdits") return "Accept edits, ask before commands";
         if (key == "plan") return "Plan first (only reads, until you approve a plan)";
@@ -2169,13 +2250,13 @@ wxString ConversationFrame::PermissionName(const std::string& key) const {
     }
     ProviderConfig provider;
     std::string model, error;
-    if (m_conv.type == ConversationType::Code && ResolveModel(provider, model, error) && provider.kind == "codex") {
+    if (c.type == ConversationType::Code && ResolveModelFor(c, provider, model, error) && provider.kind == "codex") {
         if (key == "ask") return "Ask for additional access";
         if (key == "auto") return "Run in workspace, ask for extra access";
         if (key == "deny") return "Read-only sandbox";
         if (key == "plan") return "Plan first (read-only)";
     }
-    bool computer = m_conv.type == ConversationType::Computer;
+    bool computer = c.type == ConversationType::Computer;
     if (key == "ask") return computer ? "Ask before each action" : "Ask each time";
     if (key == "auto") return computer ? "Act without asking" : "Run without asking";
     if (key == "deny") return computer ? "Only look, never act" : "Never run commands";
@@ -2183,36 +2264,48 @@ wxString ConversationFrame::PermissionName(const std::string& key) const {
 }
 
 std::vector<std::pair<std::string, wxString>> ConversationFrame::PermissionChoices() const {
+    return m_remote ? m_remotePermissionChoices : PermissionChoicesOf(m_conv);
+}
+
+std::vector<std::pair<std::string, wxString>> ConversationFrame::PermissionChoicesOf(const Conversation& c) {
     std::vector<std::pair<std::string, wxString>> choices;
-    if (m_conv.type == ConversationType::Chat) return choices;
+    if (c.type == ConversationType::Chat) return choices;
     const GeneralSettings& g = AppSettings().general;
-    std::string global = m_conv.type == ConversationType::Computer ? g.computerApproval : g.commandApproval;
-    if (UsesClaudeCode()) {
+    std::string global = c.type == ConversationType::Computer ? g.computerApproval : g.commandApproval;
+    if (UsesClaudeCodeFor(c)) {
         // "Default": as FastChat's Commands setting has it (Run without asking:
         // edits accepted, and FastChat allows the rest).
-        std::string setting = EffectiveApproval();
+        std::string setting = EffectiveApprovalOf(c);
         wxString name = setting == "auto" ? "Run without asking" : setting == "deny" ? "Never run commands" : "Ask each time";
         choices.emplace_back("", "&Default (" + name + ", from the settings)");
         for (const char* key : {"default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"}) {
-            choices.emplace_back(key, PermissionName(key));
+            choices.emplace_back(key, PermissionNameOf(c, key));
         }
         return choices;
     }
-    choices.emplace_back("", "&Default (" + PermissionName(global) + ")");
-    for (const char* key : {"ask", "auto", "deny"}) choices.emplace_back(key, PermissionName(key));
+    choices.emplace_back("", "&Default (" + PermissionNameOf(c, global) + ")");
+    for (const char* key : {"ask", "auto", "deny"}) choices.emplace_back(key, PermissionNameOf(c, key));
     ProviderConfig provider;
     std::string model, error;
-    if (m_conv.type == ConversationType::Code && ResolveModel(provider, model, error) && provider.kind == "codex")
-        choices.emplace_back("plan", PermissionName("plan"));
+    if (c.type == ConversationType::Code && ResolveModelFor(c, provider, model, error) && provider.kind == "codex")
+        choices.emplace_back("plan", PermissionNameOf(c, "plan"));
     return choices;
 }
 
 std::string ConversationFrame::CurrentPermission() const {
-    return UsesClaudeCode() ? m_conv.settings.agentMode : m_conv.settings.commandApproval;
+    return m_remote ? m_remotePermission : CurrentPermissionOf(m_conv);
+}
+
+std::string ConversationFrame::CurrentPermissionOf(const Conversation& c) {
+    return UsesClaudeCodeFor(c) ? c.settings.agentMode : c.settings.commandApproval;
 }
 
 void ConversationFrame::SetPermission(const std::string& key) {
-    if (RemoteRefuses()) return;
+    if (m_remote) {
+        if (WatchOnly()) return;
+        m_remotePermission = key;
+        RemoteChange({{"permission", key}});
+    }
     bool claude = UsesClaudeCode();
     if (claude) m_conv.settings.agentMode = key;
     else m_conv.settings.commandApproval = key;
@@ -2223,7 +2316,7 @@ void ConversationFrame::SetPermission(const std::string& key) {
     }
     name.Replace("&", "");
     wxString said = (claude ? "Mode: " : m_conv.type == ConversationType::Computer ? "Actions: " : "Commands: ") + name;
-    if (m_running && claude) {
+    if (m_running && claude && !m_remote) {
         // Claude Code switches now; "Default" is the mode FastChat's setting gives.
         std::string mode = key;
         if (mode.empty()) mode = EffectiveApproval() == "auto" ? "acceptEdits" : "default";
@@ -2234,7 +2327,6 @@ void ConversationFrame::SetPermission(const std::string& key) {
 }
 
 void ConversationFrame::NextPermission() {
-    if (RemoteRefuses()) return;
     if (PermissionChoices().empty()) {
         SetStatus("Chat conversations run nothing");
         AppSpeech().Announce("Chat conversations run nothing");
@@ -2255,7 +2347,16 @@ void ConversationFrame::NextPermission() {
 }
 
 void ConversationFrame::ChangeModel() {
-    if (RemoteRefuses()) return;
+    if (m_remote) {
+        if (WatchOnly()) return;
+        ChooseRemoteModel(this, m_target, true, [this](json choice) {
+            if (choice.is_null()) return;
+            json changes = {{"provider", JsonStr(choice, "provider")}, {"model", JsonStr(choice, "model")}};
+            std::string label = JsonStr(choice, "label");
+            RemoteChange(changes, label.empty() ? wxString("Using the default model") : "Using " + U(label));
+        });
+        return;
+    }
     std::string p = m_conv.settings.providerId, m = m_conv.settings.model;
     if (!PickModel(this, p, m, true)) return;
     m_conv.settings.providerId = p;
@@ -2269,7 +2370,13 @@ void ConversationFrame::ChangeModel() {
 }
 
 void ConversationFrame::EditSettings() {
-    if (RemoteRefuses()) return;
+    if (m_remote) {
+        if (WatchOnly()) return;
+        json changes;
+        json current = m_remoteSettings.is_object() ? m_remoteSettings : json::object();
+        if (EditRemoteSettings(this, U(m_target.deviceName), current, changes)) RemoteChange(changes, "Settings changed");
+        return;
+    }
     Raise();
     Conversation copy = m_conv;
     if (!EditConversationSettings(this, copy)) return;
@@ -2292,7 +2399,16 @@ void ConversationFrame::SaveConversation() {
 }
 
 void ConversationFrame::Rename() {
-    if (RemoteRefuses()) return;
+    if (m_remote) {
+        if (WatchOnly()) return;
+        wxTextEntryDialog dlg(this, "Name:", "Rename conversation", U(m_conv.title));
+        if (dlg.ShowModal() != wxID_OK) return;
+        std::string title = Trim(S(dlg.GetValue()));
+        m_conv.title = title;
+        UpdateTitle();
+        RemoteChange({{"title", title}}, "Renamed");
+        return;
+    }
     wxTextEntryDialog dlg(this, "Name:", "Rename conversation", U(m_conv.title));
     if (dlg.ShowModal() != wxID_OK) return;
     m_conv.title = Trim(S(dlg.GetValue()));
@@ -2359,11 +2475,16 @@ void ConversationFrame::Export() {
 }
 
 void ConversationFrame::ClearMessages() {
-    if (RemoteRefuses()) return;
     if (m_running || m_messages.empty()) return;
+    if (m_remote && WatchOnly()) return;
     if (!AskYesNo(this, "Delete every message in this conversation?", "Clear")) return;
+    if (m_remote) {
+        RemoteEditOp("clear", 0, "Clearing the conversation", nullptr);
+        return;
+    }
     AppDatabase().DeleteAllMessages(m_conv.id);
     m_messages.clear();
+    m_messagesGeneration++;  // watchers on other computers start over
     FillList();
     UpdateStatusBar();
     TellMainChanged();
@@ -2492,25 +2613,117 @@ remote::HostView ConversationFrame::RemoteView() const {
     v.status = m_statusText;
     v.runningTool = m_runningTool;
     v.turn = m_streamTurn;
+    v.generation = m_messagesGeneration;
     v.streamName = m_streamModel.empty() ? std::string() : ModelDisplayName(m_conv.settings.providerId, m_streamModel);
     v.text = m_streamText;
     v.reasoning = m_streamReasoning;
     v.prompt = m_hostPrompt;
+    v.details = RemoteDetailsOf(m_conv);
     v.outcome = m_lastOutcome;
     v.error = m_lastError;
     v.rev = remote::ViewRev(v);
     return v;
 }
 
-bool ConversationFrame::RemoteSend(const std::string& text, bool& queued, std::string& error) {
+bool ConversationFrame::RemoteSend(const std::string& text, std::vector<Attachment> attachments, bool& queued,
+                                   std::string& error) {
     queued = m_running;
     if (!m_running) {
         ProviderConfig provider;
         std::string model;
         if (!ResolveModel(provider, model, error)) return false;
     }
-    if (!SendText(text, {})) {
+    for (const auto& a : attachments) {
+        std::string problem = AttachmentProblem(a, !AttachmentFolder().empty());
+        if (!problem.empty()) {
+            error = problem;
+            return false;
+        }
+    }
+    if (!SendText(text, std::move(attachments))) {
         error = "It could not be sent there.";
+        return false;
+    }
+    return true;
+}
+
+bool ConversationFrame::RemoteSet(const json& changes, std::string& error) {
+    Conversation changed = m_conv;
+    if (!ApplyRemoteSettings(changed, changes, error)) return false;
+    // Effort and permission modes go through their own steps (said aloud here,
+    // and Claude Code switches at once); everything else as it came.
+    std::string effort = changed.settings.reasoningEffort;
+    std::string permission = CurrentPermissionOf(changed);
+    changed.settings.reasoningEffort = m_conv.settings.reasoningEffort;
+    changed.settings.agentMode = m_conv.settings.agentMode;
+    changed.settings.commandApproval = m_conv.settings.commandApproval;
+    m_conv.title = changed.title;
+    m_conv.settings = changed.settings;
+    SaveConversation();
+    UpdateTitle();
+    UpdateStatusBar();
+    if (changes.contains("effort")) SetEffort(effort);
+    if (changes.contains("permission")) SetPermission(permission);
+    if (changes.contains("provider") || changes.contains("model")) {
+        ProviderConfig provider;
+        std::string model, problem;
+        if (ResolveModel(provider, model, problem)) SetStatus("Using " + U(ModelDisplayName(provider.id, model)));
+    }
+    TellMainChanged();
+    return true;
+}
+
+bool ConversationFrame::RemoteEdit(const std::string& op, int64_t messageId, std::string& error) {
+    if (m_running) {
+        error = "Stop the response first.";
+        return false;
+    }
+    int index = -1;
+    for (int i = 0; i < static_cast<int>(m_messages.size()); i++) {
+        if (m_messages[i].id == messageId) index = i;
+    }
+    bool needsMessage = op == "delete" || op == "delete_after" || op == "truncate_from" || op == "regenerate_from";
+    if (needsMessage && index < 0) {
+        error = "That message is not there any more.";
+        return false;
+    }
+    if (op == "delete" || op == "delete_after") {
+        DeleteMessage(index, op == "delete_after", false);
+    } else if (op == "truncate_from") {
+        // Edit and resend: it and what came after go; the text goes back to whoever edits it.
+        for (size_t i = index; i < m_messages.size(); i++) AppDatabase().DeleteMessage(m_messages[i].id);
+        m_messages.erase(m_messages.begin() + index, m_messages.end());
+        m_messagesGeneration++;  // watchers on other computers start over
+        FillList(static_cast<int>(m_messages.size()) - 1);
+        UpdateStatusBar();
+        TellMainChanged();
+    } else if (op == "regenerate_from") {
+        RegenerateFrom(index);
+    } else if (op == "regenerate") {
+        Regenerate();
+    } else if (op == "compact") {
+        ProviderConfig provider;
+        std::string model;
+        if (!ResolveModel(provider, model, error)) return false;
+        const ProviderKindInfo* kind = FindProviderKind(provider.kind);
+        if (kind && (kind->style == ApiStyle::Codex || kind->style == ApiStyle::Freebuff)) {
+            error = std::string(kind->displayName) + " compacts its context on its own; FastChat cannot ask it to.";
+            return false;
+        }
+        if (!(kind && kind->style == ApiStyle::ClaudeCode) && ContextMessages(m_messages).size() < 3) {
+            error = "There is not enough to compact yet.";
+            return false;
+        }
+        Compact();
+    } else if (op == "clear") {
+        AppDatabase().DeleteAllMessages(m_conv.id);
+        m_messages.clear();
+        m_messagesGeneration++;  // watchers on other computers start over
+        FillList();
+        UpdateStatusBar();
+        TellMainChanged();
+    } else {
+        error = "FastChat there does not know how to do that.";
         return false;
     }
     return true;
@@ -2547,12 +2760,52 @@ BrynifyClient ConversationFrame::RemoteClient() const {
 }
 
 void ConversationFrame::RemoteAsk(const std::string& action, json data, std::function<void(BrynifyResult)> done) {
-    BrynifyClient client = RemoteClient();
-    std::string device = m_target.deviceId;
+    RemoteTarget target = m_target;
     RunInBackground<BrynifyResult>(
-        this,
-        [client, device, action, data]() { return client.Ask(device, action, data, remote::kAskTimeoutSec); },
-        std::move(done));
+        this, [target, action, data]() { return AskRemote(target, action, data); }, std::move(done));
+}
+
+bool ConversationFrame::WatchOnly() {
+    if (m_remoteAccess != "view") return false;
+    wxString said = U(m_target.deviceName) + " is shared with you to watch only.";
+    SetStatus(said);
+    AppSpeech().Announce(S(said));
+    return true;
+}
+
+void ConversationFrame::RemoteChange(json changes, const wxString& done) {
+    if (WatchOnly()) return;
+    changes["conv"] = m_conv.id;
+    RemoteAsk(remote::kSet, changes, [this, done](BrynifyResult r) {
+        if (!r.ok) {
+            SetStatus("Not changed: " + U(r.error));
+            ShowError(this, U(r.error), "Not changed");
+            return;
+        }
+        if (!done.empty()) {
+            SetStatus(done);
+            AppSpeech().Announce(S(done));
+        }
+    });
+}
+
+void ConversationFrame::RemoteEditOp(const std::string& op, int64_t messageId, const wxString& doing,
+                                     std::function<void()> after) {
+    if (WatchOnly()) return;
+    if (messageId < 0 || (messageId == 0 && (op == "delete" || op == "delete_after" || op == "truncate_from" ||
+                                             op == "regenerate_from"))) {
+        SetStatus("That row is not a message there");
+        return;
+    }
+    SetStatus(doing);
+    RemoteAsk(remote::kEdit, {{"conv", m_conv.id}, {"op", op}, {"id", messageId}}, [this, after](BrynifyResult r) {
+        if (!r.ok) {
+            SetStatus(U(r.error));
+            ShowError(this, U(r.error), U(m_target.deviceName));
+            return;
+        }
+        if (after) after();
+    });
 }
 
 void ConversationFrame::RemoteWatch() {
@@ -2570,6 +2823,7 @@ void ConversationFrame::RemoteWatch() {
     from.textLen = m_streamText.size();
     from.reasoningLen = m_streamReasoning.size();
     from.rev = m_remoteRev;
+    from.generation = m_remoteGeneration;
     json data = remote::WatchFromToJson(from);
     data["conv"] = m_conv.id;
     RemoteAsk(remote::kWatch, data, [this](BrynifyResult r) {
@@ -2624,6 +2878,27 @@ void ConversationFrame::ApplyRemote(const json& r) {
     if (auto it = r.find("status_bar"); it != r.end() && it->is_array()) {
         for (const auto& f : *it) m_remoteStatusBar.push_back(f.is_string() ? f.get<std::string>() : std::string());
     }
+    if (std::string access = JsonStr(r, "access"); !access.empty()) m_remoteAccess = access;
+    // What can be set there.
+    if (auto it = r.find("details"); it != r.end() && it->is_object()) {
+        const json& d = *it;
+        m_conv.settings.reasoningEffort = JsonStr(d, "effort");
+        m_remoteEffortLevels.clear();
+        if (auto l = d.find("effort_levels"); l != d.end() && l->is_array()) {
+            for (const auto& e : *l) {
+                if (e.is_string()) m_remoteEffortLevels.push_back(e.get<std::string>());
+            }
+        }
+        m_remoteEffortDefault = JsonStr(d, "effort_default");
+        m_remotePermission = JsonStr(d, "permission");
+        m_remoteApproval = JsonStr(d, "approval", "ask");
+        m_remotePermissionChoices.clear();
+        if (auto l = d.find("permissions"); l != d.end() && l->is_array()) {
+            for (const auto& c : *l) m_remotePermissionChoices.emplace_back(JsonStr(c, "key"), U(JsonStr(c, "label")));
+        }
+        m_conv.pinned = JsonBool(d, "pinned");
+        m_remoteSettings = d.contains("settings") ? d["settings"] : json();
+    }
     bool resync = false;
 
     // Messages: from scratch, or the new ones.
@@ -2631,6 +2906,7 @@ void ConversationFrame::ApplyRemote(const json& r) {
     if (auto it = r.find("messages"); it != r.end() && it->is_array()) {
         for (const auto& j : *it) incoming.push_back(remote::MessageFromJson(j));
     }
+    m_remoteGeneration = JsonInt(r, "generation", -1);
     if (JsonBool(r, "reset")) {
         m_remoteOmitted = JsonInt(r, "omitted");
         m_remoteCount = m_remoteOmitted + static_cast<int64_t>(incoming.size());
@@ -2730,6 +3006,12 @@ void ConversationFrame::ShowRemotePrompt() {
     std::string id = JsonStr(p, "id");
     if (id.empty() || id != m_promptShownId || m_promptHandle.Open() || m_remoteClosing) return;
     std::string kind = JsonStr(p, "kind");
+    if (m_remoteAccess == "view") {
+        // Only watching: it is answered there.
+        m_promptDoneId = id;
+        SetStatus("Waiting for an answer on " + U(m_target.deviceName));
+        return;
+    }
     if (IsIconized()) Iconize(false);
     Raise();
     EventContext ctx = MakeContext();
@@ -2797,17 +3079,15 @@ void ConversationFrame::WithFullMessage(int index, std::function<void(int)> then
         std::string error;
         json message;
     };
-    BrynifyClient client = RemoteClient();
-    std::string device = m_target.deviceId;
+    RemoteTarget target = m_target;
     int64_t conv = m_conv.id;
     RunInBackground<Full>(
         this,
-        [client, device, conv, id]() {
+        [target, conv, id]() {
             Full f;
             std::string all;
             for (int pieces = 0; pieces < 1000; pieces++) {
-                BrynifyResult r = client.Ask(device, remote::kMessage, {{"conv", conv}, {"id", id}, {"offset", all.size()}},
-                                             remote::kAskTimeoutSec);
+                BrynifyResult r = AskRemote(target, remote::kMessage, {{"conv", conv}, {"id", id}, {"offset", all.size()}});
                 if (!r.ok) {
                     f.error = r.error;
                     return f;

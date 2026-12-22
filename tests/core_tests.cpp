@@ -2604,6 +2604,35 @@ static void TestRemoteProtocol() {
     CHECK_EQ(WatchFromJson({{"count", -5}}).count, int64_t{0});
     CHECK_EQ(JsonStr(json{{"a", nullptr}}, "a", "x"), std::string("x"));
     CHECK_EQ(JsonInt(json{{"a", "7"}}, "a", 3), int64_t{3});
+
+    // Messages removed there (and their ids taken again): a controller that knows
+    // the generation starts over; one that does not (older) goes on as before.
+    HostView g;
+    std::vector<Message> two(msgs.begin(), msgs.begin() + 2);
+    g.messages = &two;
+    g.generation = 3;
+    WatchFrom gf;
+    gf.initial = false;
+    gf.count = 2;
+    gf.after = 20;
+    gf.generation = 2;
+    CHECK(JsonBool(BuildWatchReply(g, gf, nameOf), "reset"));
+    gf.generation = 3;
+    CHECK(!JsonBool(BuildWatchReply(g, gf, nameOf), "reset"));
+    gf.generation = -1;
+    CHECK(!JsonBool(BuildWatchReply(g, gf, nameOf), "reset"));
+    CHECK_EQ(WatchFromJson(json::object()).generation, int64_t{-1});
+
+    // What an account a computer is shared with to watch may ask.
+    CHECK(Allowed("owner", kSend) && Allowed("control", kNew) && Allowed("", kDelete));
+    CHECK(Allowed("view", kList) && Allowed("view", kWatch) && Allowed("view", kMessage));
+    for (const char* a : {kSend, kStop, kAnswer, kNew, kModels, kSet, kEdit, kUpload, kDelete, kAccount}) CHECK(!Allowed("view", a));
+    // Details are part of what changes a watch.
+    HostView d;
+    d.details = {{"effort", "low"}};
+    std::string before = ViewRev(d);
+    d.details["effort"] = "high";
+    CHECK(ViewRev(d) != before);
 }
 
 // Against a Brynify server (tests/brynify_local.py), when FASTCHAT_BRYNIFY_URL
@@ -2646,6 +2675,7 @@ static void TestBrynify() {
             for (const auto& req : in.data["requests"]) {
                 std::string action = JsonStr(req, "action");
                 if (action == "echo") host.Reply(JsonStr(req, "id"), req["data"]);
+                else if (action == "who") host.Reply(JsonStr(req, "id"), {{"from", JsonStr(req, "from_account")}, {"access", JsonStr(req, "access", "owner")}});
                 else host.Reply(JsonStr(req, "id"), json::object(), false, "No such thing here.");
             }
         }
@@ -2658,6 +2688,34 @@ static void TestBrynify() {
     CHECK(!refused.ok);
     CHECK_EQ(refused.code, std::string("refused"));
     CHECK_EQ(refused.error, std::string("No such thing here."));
+    BrynifyResult own = controller.Ask(host.DeviceId(), "who", json::object(), 20);
+    CHECK(own.ok && JsonStr(own.data, "access") == "owner");
+
+    // Shared with another account, to watch: it sees the computer, and the
+    // computer sees who asks and how far.
+    BrynifyClient otherSignIn;
+    CHECK(otherSignIn.Login("other", "password-other").ok);
+    BrynifyClient other(otherSignIn.Token());
+    CHECK(!other.Ask(host.DeviceId(), "who", json::object(), 3).ok);  // not shared yet
+    CHECK(host.Share(host.DeviceId(), "other", "view").ok);
+    BrynifyResult shares = host.Shares(host.DeviceId());
+    CHECK(shares.ok && shares.data["shares"].size() == 1 && JsonStr(shares.data["shares"][0], "access") == "view");
+    BrynifyResult theirs = other.Devices();
+    bool seen = false;
+    for (const auto& d : theirs.data["devices"]) {
+        if (JsonStr(d, "device_id") == host.DeviceId()) {
+            seen = JsonBool(d, "shared") && JsonStr(d, "owner") == "tess" && JsonStr(d, "access") == "view";
+        }
+    }
+    CHECK(seen);
+    BrynifyResult asked = other.Ask(host.DeviceId(), "who", json::object(), 20, nullptr, "tess");
+    CHECK(asked.ok && JsonStr(asked.data, "from") == "other" && JsonStr(asked.data, "access") == "view");
+    CHECK(host.SetShareAccess(host.DeviceId(), "other", "control").ok);
+    asked = other.Ask(host.DeviceId(), "who", json::object(), 20);  // without the owner, as older clients ask
+    CHECK(asked.ok && JsonStr(asked.data, "access") == "control");
+    CHECK(!host.Share(host.DeviceId(), "nobody-at-all", "view").ok);
+    CHECK(host.Unshare(host.DeviceId(), "other").ok);
+    CHECK(!other.Ask(host.DeviceId(), "who", json::object(), 3, nullptr, "tess").ok);
     // Cancelling a wait ends it at once.
     std::atomic<bool> cancel{true};
     BrynifyClient idle(signIn.Token(), "test-idle");

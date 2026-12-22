@@ -11,6 +11,7 @@
 #include "core/remote.h"
 #include "ui/activity_window.h"
 #include "ui/dialogs.h"
+#include "ui/remote_host.h"
 
 #include <wx/weakref.h>
 
@@ -21,15 +22,6 @@
 #include <vector>
 
 class MainFrame;
-
-// A conversation on another computer, shown and driven from this one (remote sessions).
-struct RemoteTarget {
-    std::string deviceId;
-    std::string deviceName;
-    int64_t conversationId = 0;
-    std::string title;
-    ConversationType type = ConversationType::Chat;
-};
 
 class ConversationFrame : public wxFrame, public ChatListener {
 public:
@@ -45,12 +37,28 @@ public:
     // Remote sessions, on the computer the conversation is on: what another
     // computer sees of it, and what it does to it.
     remote::HostView RemoteView() const;
+    const Conversation& Conv() const { return m_conv; }
     // False (with why) if it could not be sent; `queued`: it waits for the response running now.
-    bool RemoteSend(const std::string& text, bool& queued, std::string& error);
+    bool RemoteSend(const std::string& text, std::vector<Attachment> attachments, bool& queued, std::string& error);
+    // Change it (remote::kSet), or its messages (remote::kEdit: "delete",
+    // "delete_after", "truncate_from", "regenerate", "regenerate_from",
+    // "compact", "clear"), as another computer asked. False, with why, if not.
+    bool RemoteSet(const json& changes, std::string& error);
+    bool RemoteEdit(const std::string& op, int64_t messageId, std::string& error);
     void RemoteStop();
     // Answer the approval or question waiting here (`promptId`), as if answered
     // in its dialog. False (with why) if it is not waiting any more.
     bool RemoteAnswer(const std::string& promptId, const json& answer, std::string& error);
+
+    // What a conversation runs on and what can be set on it, for any
+    // conversation (remote sessions describe ones that are not open).
+    static bool ResolveModelFor(const Conversation& c, ProviderConfig& provider, std::string& model, std::string& error);
+    static bool UsesClaudeCodeFor(const Conversation& c);
+    static std::vector<std::string> EffortLevelsOf(const Conversation& c);
+    static std::string EffectiveApprovalOf(const Conversation& c);
+    static wxString PermissionNameOf(const Conversation& c, const std::string& key);
+    static std::vector<std::pair<std::string, wxString>> PermissionChoicesOf(const Conversation& c);
+    static std::string CurrentPermissionOf(const Conversation& c);
 
     void FocusInput();
     // A response (or compaction) is running.
@@ -149,7 +157,7 @@ private:
     void CopyMessage(int index);
     void CopyCodeBlocks(int index);
     void SpeakMessage(int index);
-    void DeleteMessage(int index, bool andAfter);
+    void DeleteMessage(int index, bool andAfter, bool confirm = true);
     void EditMessage(int index);
     void RegenerateFrom(int index);
     void Regenerate();
@@ -191,6 +199,13 @@ private:
     void ShowRemotePrompt();
     // Says so and returns true when this cannot be done to a conversation on another computer.
     bool RemoteRefuses();
+    // Says so and returns true when the other computer is shared with this
+    // account to watch only.
+    bool WatchOnly();
+    // Change the conversation there (remote::kSet), saying `done` when it has.
+    void RemoteChange(json changes, const wxString& done = wxString());
+    // Change its messages there (remote::kEdit), then `after`.
+    void RemoteEditOp(const std::string& op, int64_t messageId, const wxString& doing, std::function<void()> after);
     // Runs `then` (with the message's index) once its whole text is here:
     // from another computer, long ones arrive cut.
     void WithFullMessage(int index, std::function<void(int)> then);
@@ -247,6 +262,7 @@ private:
     json m_remoteAnswer;           // the answer another computer gave it
     PromptHandle m_promptHandle;   // the dialog asking it here
     int64_t m_streamTurn = 0;      // counts streamed steps (each starts its text afresh)
+    int64_t m_messagesGeneration = 0;  // counts removals of messages (ids can come back after one)
     std::string m_lastOutcome;     // the last response: "done", "stopped", "failed"
     std::string m_lastError;
 
@@ -257,9 +273,18 @@ private:
     int64_t m_remoteCount = 0;     // messages up to the last we have, on the host (some left out)
     int64_t m_remoteOmitted = 0;   // older messages not brought over
     int64_t m_remoteTurn = -1;
+    int64_t m_remoteGeneration = -1;  // the host's count of removals, as last seen
     std::string m_remoteRev;
     std::string m_remoteModel, m_remoteProvider, m_remoteProviderKind;
     std::vector<std::string> m_remoteStatusBar;
+    // What can be set there: reasoning effort and permission modes, as the other computer offers them.
+    std::vector<std::string> m_remoteEffortLevels;
+    std::string m_remoteEffortDefault;   // the name of its default effort ("High")
+    std::vector<std::pair<std::string, wxString>> m_remotePermissionChoices;
+    std::string m_remotePermission;      // the one chosen ("" default)
+    std::string m_remoteApproval;        // what its commands setting comes to ("ask", "auto", "deny")
+    json m_remoteSettings;               // system prompt, temperature, maximum tokens, web tools
+    std::string m_remoteAccess = "owner"; // "owner", "control" (shared with you) or "view" (watch only)
     json m_remotePrompt;           // what the host is asking (null: nothing)
     std::string m_promptShownId;   // the one whose dialog is open here
     std::string m_promptDoneId;    // the last one answered (here or there)

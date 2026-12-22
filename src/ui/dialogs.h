@@ -58,6 +58,9 @@ bool EditProvider(wxWindow* parent, ProviderConfig& config, bool adding);
 
 // Fetch and show a provider's account details (credits, spend, limits).
 void ShowAccountInfo(wxWindow* parent, const ProviderConfig& config);
+// Those details as text (remote sessions send them to another computer).
+struct AccountInfo;
+std::string AccountText(const ProviderConfig& config, const AccountInfo& info);
 
 // The conversation's own settings. Returns false if cancelled.
 bool EditConversationSettings(wxWindow* parent, Conversation& conversation);
