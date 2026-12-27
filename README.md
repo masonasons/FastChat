@@ -152,6 +152,12 @@ Both computers sign in to the same [Brynify account](https://account.brynify.me)
 
 In the conversations list, F2 renames, Ctrl+P pins and Delete deletes, there.
 
+**Remove that computer** (or Delete in the computers list) takes one of your
+computers off your account, online or not: FastChat there is signed out of
+Brynify, and anyone it was shared with loses it. Its conversations stay on it.
+Sign in on it again to have it back. On iPhone and iPad, swipe the computer, or
+use its Remove action in VoiceOver.
+
 A conversation from another computer opens in an ordinary conversation window,
 with the computer's name in its title, the same keys, buffers, speech and
 sounds, and the other computer's status bar. Long messages are brought over

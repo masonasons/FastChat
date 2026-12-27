@@ -154,6 +154,15 @@ BrynifyResult BrynifyClient::ForgetDevice(const std::string& deviceId) const {
     return Call("DELETE", "/devices/" + UrlEncode(deviceId));
 }
 
+BrynifyResult BrynifyClient::RemoveDevice(const std::string& deviceId) const {
+    BrynifyResult r = Call("DELETE", "/devices/" + UrlEncode(deviceId) + "?sign_out=true");
+    if (!r.ok && r.code == "not_found") {  // already gone (removed from another computer, say)
+        r.ok = true;
+        r.error.clear();
+    }
+    return r;
+}
+
 BrynifyResult BrynifyClient::Devices() const {
     return Call("GET", "/devices");
 }

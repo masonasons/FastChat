@@ -55,6 +55,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Your computers and those shared with you, online ones first. `signedOut`:
 // the sign-in has ended (sign in again).
 + (void)devicesWithCompletion:(void (^)(NSArray<FCDevice*>* devices, NSString* _Nullable error, BOOL signedOut))completion;
+// Takes one of the account's own computers off it, and signs FastChat out there.
++ (void)removeDevice:(NSString*)deviceId completion:(void (^)(NSString* _Nullable error))completion;
 + (void)conversationsOn:(FCDevice*)device
              completion:(void (^)(NSArray<FCRemoteConversation*>* conversations, NSString* _Nullable error))completion;
 

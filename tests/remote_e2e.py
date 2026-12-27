@@ -603,6 +603,15 @@ def test_host(args, info, mock_url, work):
         owner.call("DELETE", "/devices/e2e-host/shares/other")
         ok, _ = them.ask("e2e-host", "fastchat.list", {}, timeout=5)
         check(not ok, "and once it is no longer shared, nothing")
+
+        # Removed from another computer: FastChat signs out here, and does not come back by itself
+        s_, _ = me.call("DELETE", "/devices/e2e-host?sign_out=true")
+        time.sleep(8)
+        s2, d2 = me.call("GET", "/devices")
+        check(s_ == 200 and s2 == 200 and all(x["device_id"] != "e2e-host" for x in d2["devices"]),
+              "removed from another computer, it stays off the list")
+        with open(os.path.join(data, "settings.json"), encoding="utf-8") as f:
+            check(not json.load(f)["remote"].get("token"), "and is signed out")
     finally:
         close_fastchat(proc)
 
@@ -635,6 +644,7 @@ class FakeHost:
         self.running, self.turn, self.text, self.prompt, self.outcome = False, 0, "", None, ""
         self.sent, self.answers, self.stops = [], [], 0
         self.stop_flag = False
+        self.signed_out = False
         threading.Thread(target=self.listen, daemon=True).start()
 
     def rev(self):
@@ -648,6 +658,9 @@ class FakeHost:
     def listen(self):
         while not self.stop_flag:
             s, d = self.bfy.call("GET", "/inbox?wait=10")
+            if s == 401:  # removed
+                self.signed_out = True
+                return
             for req in d.get("requests", []) if s == 200 else []:
                 threading.Thread(target=self.handle, args=(req,), daemon=True).start()
 
@@ -916,8 +929,26 @@ def test_controller(args, info, mock_url, work):
                 viewer.ask("pv", "echo watched")
                 time.sleep(4)
                 check(window_titled(proc.pid, "Run command", 1, exact=True) is None, "and approvals there are not asked here")
+            click(child(rw, "Button", "Remove &that computer..."))
+            box = window_titled(proc.pid, "Remove computer", 20, exact=True)
+            if check(box is not None and child(box, "Button", "&Yes") is None, "it is its owner's to remove, and it says so"):
+                user32.PostMessageW(box, WM_CLOSE, 0, 0)
+                wait_for(lambda: window_titled(proc.pid, "Remove computer", 1, exact=True) is None, 10)
+            check(not viewer.signed_out, "so it stays")
         finally:
             viewer.stop_flag = True
+
+        # Removing one of the account's own computers
+        row = next(i for i, r in enumerate(list_rows(devices)) if r.startswith("Python host"))
+        send(devices, LB_SETCURSEL, row)
+        click(child(rw, "Button", "Remove &that computer..."))
+        ask = window_titled(proc.pid, "Remove computer", 20, exact=True)
+        if check(ask is not None, "removing a computer asks first"):
+            click(child(ask, "Button", "&Yes"))
+        check(wait_for(lambda: not any(r.startswith("Python host") for r in list_rows(devices)), 20), "then it goes from the list")
+        check(wait_for(lambda: host.signed_out, 20), "and is signed out there")
+        check(wait_for(lambda: not any("on Python host - FastChat" in text_of(h) for h in windows_of(proc.pid)), 10),
+              "its open conversations close here")
     finally:
         host.stop_flag = True
         close_fastchat(proc)

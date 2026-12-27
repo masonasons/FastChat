@@ -2917,6 +2917,21 @@ static void TestBrynify() {
     CHECK_EQ(none.code, std::string("no_answer"));
     CHECK(silent.ForgetDevice(silent.DeviceId()).ok);
     CHECK(host.ForgetDevice(host.DeviceId()).ok);
+    // Removed from another computer: signed out there, off the list, and the
+    // others stay signed in.
+    BrynifyClient goneSignIn;
+    CHECK(goneSignIn.Login("tess", "password-tess").ok);
+    BrynifyClient gone(goneSignIn.Token(), "test-gone-" + NewId().substr(0, 6));
+    CHECK(gone.RegisterDevice("Gone", "0.1.0").ok);
+    CHECK(controller.RemoveDevice(gone.DeviceId()).ok);
+    CHECK(gone.Inbox(0, nullptr).SignedOut());
+    CHECK(gone.RegisterDevice("Gone", "0.1.0").SignedOut());
+    CHECK(controller.RemoveDevice(gone.DeviceId()).ok);  // already gone is fine
+    CHECK(controller.Me().ok);
+    devices = controller.Devices();
+    listed = false;
+    for (const auto& d : devices.data["devices"]) listed = listed || JsonStr(d, "device_id") == gone.DeviceId();
+    CHECK(devices.ok && !listed);
     // Asking a device the account does not have.
     BrynifyResult unknown = controller.Ask("no-such-device", "echo", json::object(), 2);
     CHECK(!unknown.ok);

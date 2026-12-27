@@ -6,6 +6,7 @@ final class RemoteViewController: UITableViewController, UITextFieldDelegate {
     private var devices: [FCDevice] = []
     private var loadError: String?
     private var loading = false
+    private var stale = false  // the list being fetched was asked for before a computer was removed
     private let userField = UITextField()
     private let passwordField = UITextField()
     private var timer: Timer?
@@ -75,6 +76,13 @@ final class RemoteViewController: UITableViewController, UITextFieldDelegate {
             guard let self else { return }
             self.loading = false
             self.refreshControl?.endRefreshing()
+            if self.stale {
+                self.stale = false
+                if !signedOut {
+                    self.refresh()
+                    return
+                }
+            }
             if signedOut {
                 self.showMessage(error ?? "Sign in again.", title: "Remote sessions")
                 self.showState()
@@ -123,6 +131,42 @@ final class RemoteViewController: UITableViewController, UITextFieldDelegate {
             signIn()
         }
         return true
+    }
+
+    // MARK: Removing a computer
+
+    /// Swiping a computer (VoiceOver's actions have it too). One another
+    /// account shares is theirs to stop sharing.
+    override func tableView(_ tableView: UITableView,
+                            trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath) -> UISwipeActionsConfiguration? {
+        guard FCRemote.signedIn, indexPath.section == 0, indexPath.row < devices.count,
+              !devices[indexPath.row].shared else { return nil }
+        let device = devices[indexPath.row]
+        let remove = UIContextualAction(style: .destructive, title: "Remove") { [weak self] _, _, done in
+            done(false)  // the row goes when the list comes back without it
+            self?.remove(device)
+        }
+        let actions = UISwipeActionsConfiguration(actions: [remove])
+        actions.performsFirstActionWithFullSwipe = false
+        return actions
+    }
+
+    private func remove(_ device: FCDevice) {
+        confirm("Remove \(device.name) from your computers? FastChat there is signed out of Brynify. Its conversations stay on it. To have it back, sign in on it again.",
+                yes: "Remove") { [weak self] in
+            FCRemote.removeDevice(device.identifier) { error in
+                guard let self else { return }
+                if let error {
+                    self.showMessage("\(device.name) was not removed: " + error, title: "Remote sessions")
+                    return
+                }
+                announce("Removed " + device.name)
+                self.devices.removeAll { !$0.shared && $0.identifier == device.identifier }
+                self.tableView.reloadData()
+                self.stale = self.loading
+                self.refresh()
+            }
+        }
     }
 
     // MARK: Rows

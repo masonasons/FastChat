@@ -29,6 +29,7 @@ enum {
     ID_CLOSE_WINDOW,
     ID_NEW_REMOTE,
     ID_SHARE,
+    ID_REMOVE_DEVICE,
 };
 
 class RemoteWindow;
@@ -107,6 +108,7 @@ public:
         Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Close(); }, ID_CLOSE_WINDOW);
         Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { NewConversation(); }, ID_NEW_REMOTE);
         Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { ShowShares(); }, ID_SHARE);
+        Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { RemoveSelectedDevice(); }, ID_REMOVE_DEVICE);
         Bind(wxEVT_CHAR_HOOK, [this](wxKeyEvent& e) {
             if (e.GetKeyCode() == WXK_ESCAPE && !e.HasAnyModifiers()) {
                 Close();
@@ -217,6 +219,10 @@ private:
                 if (m_convs->GetSelection() < 0) m_convs->SetSelection(0);
                 return;
             }
+            if (IsDeleteKey(e.GetKeyCode(), e.GetModifiers())) {
+                RemoveSelectedDevice();
+                return;
+            }
             e.Skip();
         });
 
@@ -249,6 +255,7 @@ private:
         buttons->Add(new wxButton(m_in, ID_OPEN, "&Open"), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_NEW_REMOTE, "Ne&w conversation..."), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_SHARE, "S&hare this computer..."), 0, wxRIGHT, 6);
+        buttons->Add(new wxButton(m_in, ID_REMOVE_DEVICE, "Remove &that computer..."), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_REFRESH, "&Refresh"), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_SIGN_OUT, "Sign o&ut"), 0, wxRIGHT, 6);
         buttons->Add(new wxButton(m_in, ID_CLOSE_WINDOW, "Clos&e"), 0);
@@ -399,8 +406,13 @@ private:
     }
 
     void RefreshDevices(bool andConversations) {
-        if (m_loadingDevices) return;
+        if (m_loadingDevices) {
+            // A list asked for by hand, or after a change, must be newer than the one under way.
+            if (andConversations) m_devicesAgain = true;
+            return;
+        }
         m_loadingDevices = true;
+        m_devicesAgain = false;
         BrynifyClient client = MakeRemoteClient();
         std::string thisDevice = AppSettings().remote.deviceId;
         RunInBackground<BrynifyResult>(
@@ -408,6 +420,10 @@ private:
             [this, andConversations, thisDevice](BrynifyResult r) {
                 m_loadingDevices = false;
                 if (!AppSettings().remote.SignedIn()) return;
+                if (r.ok && m_devicesAgain) {
+                    RefreshDevices(true);
+                    return;
+                }
                 if (!r.ok) {
                     if (r.SignedOut()) {
                         AppSettings().remote.token.clear();
@@ -458,6 +474,44 @@ private:
                 bool deviceChanged = SelectedDevice() != selected;
                 if (andConversations || deviceChanged) RefreshConversations(deviceChanged);
                 else RefreshConversations(false);
+            });
+    }
+
+    // Take the computer chosen off the account: off the list, and signed out there.
+    void RemoveSelectedDevice() {
+        RemoteTarget device;
+        if (!SelectedTarget(device)) {
+            ShowError(this, "Choose a computer first.", "Remove computer");
+            return;
+        }
+        if (!device.owner.empty()) {
+            ShowError(this,
+                      U(device.deviceName) + " belongs to " + U(device.owner) +
+                          ", who shares it with you. They can stop sharing it, under Share this computer there.",
+                      "Remove computer");
+            return;
+        }
+        if (!AskYesNo(this,
+                      "Remove " + U(device.deviceName) +
+                          " from your computers? FastChat there is signed out of Brynify, and anyone it is shared with "
+                          "loses it. Its conversations stay on it. To have it back, sign in on it again.",
+                      "Remove computer")) {
+            return;
+        }
+        SetStatusText("Removing " + U(device.deviceName) + "...");
+        BrynifyClient client = MakeRemoteClient();
+        RunInBackground<BrynifyResult>(
+            this, [client, device]() { return client.RemoveDevice(device.deviceId); },
+            [this, device](BrynifyResult r) {
+                if (!r.ok) {
+                    SetStatusText("Not removed");
+                    ShowError(this, U(device.deviceName) + " was not removed: " + U(r.error), "Remove computer");
+                    return;
+                }
+                CloseRemoteConversations(device.owner + "/" + device.deviceId + "/");
+                SetStatusText("Removed " + U(device.deviceName));
+                AppSpeech().Announce("Removed " + device.deviceName);
+                RefreshDevices(true);
             });
     }
 
@@ -643,11 +697,16 @@ private:
     void ShowShares();
 
 public:
-    static void CloseRemoteConversations() {
-        for (auto& [key, frame] : g_remoteFrames) {
-            if (frame) frame->Close(true);
+    // Those whose key starts with `prefix` (all of them without one).
+    static void CloseRemoteConversations(const std::string& prefix = {}) {
+        for (auto it = g_remoteFrames.begin(); it != g_remoteFrames.end();) {
+            if (it->first.compare(0, prefix.size(), prefix) != 0) {
+                ++it;
+                continue;
+            }
+            if (it->second) it->second->Close(true);
+            it = g_remoteFrames.erase(it);
         }
-        g_remoteFrames.clear();
     }
 
 private:
@@ -667,6 +726,7 @@ private:
     std::vector<json> m_deviceRows;
     std::vector<json> m_convRows;
     bool m_loadingDevices = false;
+    bool m_devicesAgain = false;   // list them again once the list under way is here
     bool m_loadingConvs = false;
     int m_convGeneration = 0;
 };

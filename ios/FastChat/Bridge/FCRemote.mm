@@ -193,6 +193,17 @@ static NSString* ErrorOf(const BrynifyResult& r) {
     }).detach();
 }
 
++ (void)removeDevice:(NSString*)deviceId completion:(void (^)(NSString*))completion {
+    BrynifyClient client = Client();
+    std::string device = FCCpp(deviceId);
+    std::thread([client, device, completion]() {
+        BrynifyResult r = client.RemoveDevice(device);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(r.ok ? nil : FCStr(r.error));
+        });
+    }).detach();
+}
+
 + (void)conversationsOn:(FCDevice*)device completion:(void (^)(NSArray<FCRemoteConversation*>*, NSString*))completion {
     AskOn(device, remote::kList, json::object(), 20, ^(BrynifyResult r) {
         if (!r.ok) {

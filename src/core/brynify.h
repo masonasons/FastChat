@@ -58,7 +58,11 @@ public:
     // This computer as one of the account's devices.
     BrynifyResult RegisterDevice(const std::string& name, const std::string& appVersion,
                                  const std::atomic<bool>* cancel = nullptr) const;
+    // Off the account's list, until FastChat there checks in again.
     BrynifyResult ForgetDevice(const std::string& deviceId) const;
+    // Off the list, and signed out there: it stays off until someone signs in
+    // on it again. Never ends this client's own sign-in.
+    BrynifyResult RemoveDevice(const std::string& deviceId) const;
     // data.devices: device_id, name, platform, online, last_seen_at, this_device;
     // devices other accounts share with this one also have shared (true),
     // owner (their account) and access ("view" or "control").
